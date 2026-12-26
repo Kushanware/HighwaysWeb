@@ -14,7 +14,9 @@ import {
  */
 export function sanitizeControlPoints(points) {
   const clean = [];
+  if (!Array.isArray(points)) return clean;
   for (const p of points) {
+    if (!p || !Number.isFinite(p.x) || !Number.isFinite(p.z)) continue;
     const v = new THREE.Vector3(p.x, 0, p.z);
     if (!clean.length || clean[clean.length - 1].distanceTo(v) >= MIN_POINT_SPACING) {
       clean.push(v);
@@ -249,27 +251,35 @@ export function calculateRoadEdges(samples, width) {
       }
     }
 
-    // Prevent inner-side ribbon inversion on very tight bends by capping offset
-    // against local segment length.
+    // Prevent inner-side ribbon fold-over ONLY when the local radius of curvature
+    // is smaller than the road half-width (keeps normal curves at exact full width).
     let rightScale = miterScale;
     let leftScale = miterScale;
     if (i > 0 && i < count - 1) {
       const prev = samples[i - 1];
       const next = samples[i + 1];
-      const prevLen = Math.hypot(curr.x - prev.x, curr.z - prev.z);
-      const nextLen = Math.hypot(next.x - curr.x, next.z - curr.z);
+      const d1x = curr.x - prev.x;
+      const d1z = curr.z - prev.z;
+      const d2x = next.x - curr.x;
+      const d2z = next.z - curr.z;
+      const prevLen = Math.hypot(d1x, d1z);
+      const nextLen = Math.hypot(d2x, d2z);
       const minAdj = Math.min(prevLen, nextLen);
-      const tx = next.x - prev.x;
-      const tz = next.z - prev.z;
-      const turnCross = (curr.x - prev.x) * (next.z - curr.z) - (curr.z - prev.z) * (next.x - curr.x);
-      if (Math.abs(turnCross) > 1e-4 && minAdj > 0 && Math.hypot(tx, tz) > 1e-4) {
-        const cap = Math.max(0.25, (minAdj * 0.92) / halfWidth);
-        if (turnCross > 0) rightScale = Math.min(rightScale, cap);
-        else leftScale = Math.min(leftScale, cap);
+      if (minAdj > 1e-4) {
+        const sinTurn = (d1x * d2z - d1z * d2x) / (prevLen * nextLen);
+        const cosTurn = (d1x * d2x + d1z * d2z) / (prevLen * nextLen);
+        const absAngle = Math.abs(Math.atan2(sinTurn, cosTurn));
+        if (absAngle > 0.02) {
+          const halfTurnTan = Math.tan(Math.min(Math.PI * 0.45, absAngle * 0.5));
+          const maxSafeOffset = (minAdj / halfTurnTan) * 0.88;
+          const cap = Math.max(0.35, maxSafeOffset / halfWidth);
+          if (sinTurn > 0) rightScale = Math.min(rightScale, cap);
+          else leftScale = Math.min(leftScale, cap);
+        }
       }
     }
 
-    normals[i] = { nx, nz, miterScale };
+    normals[i] = { nx, nz, miterScale, leftScale, rightScale };
     right[i] = {
       x: curr.x + nx * halfWidth * rightScale,
       z: curr.z + nz * halfWidth * rightScale,
@@ -465,7 +475,14 @@ export function buildSpanGeometry(spanSamples, spec) {
  * Merge multiple non-empty indexed BufferGeometries that share position/normal/uv layout.
  */
 export function mergeBufferGeometriesSimple(geometries) {
-  const valid = geometries.filter((g) => g && g.attributes.position && g.attributes.position.count > 0);
+  const valid = [];
+  for (const g of geometries) {
+    if (g && g.attributes.position && g.attributes.position.count > 0) {
+      valid.push(g);
+    } else if (g && typeof g.dispose === 'function') {
+      g.dispose();
+    }
+  }
   if (!valid.length) return null;
   if (valid.length === 1) return valid[0];
 

@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import './style.css';
-import { PREVIEW_Y, ROAD_TOP_Y, SNAP_TOLERANCE, getRoadSpec } from './road/constants.js';
+import { MIN_POINT_SPACING, PREVIEW_Y, ROAD_TOP_Y, SNAP_TOLERANCE, getRoadSpec } from './road/constants.js';
 import { buildRoadCurve, evaluateSampleAtDistance } from './road/geometry.js';
 import { snapPointToRoad } from './road/intersections.js';
 import { RoadNetwork } from './road/network.js';
@@ -424,12 +424,16 @@ function drawPreview(cursorPoint = null) {
 
 function finishRoad() {
   if (points.length >= 2) {
-    saveUndo();
+    const prevSnapshot = network.snapshot();
     const type = document.querySelector('#roadType').value;
     const curveMode = activeTool === 'road' ? 'road' : 'curve';
     const road = network.addRoad(points, type, curveMode);
     updateBudget();
     if (road) {
+      undoStack.push(prevSnapshot);
+      if (undoStack.length > 40) undoStack.shift();
+      redoStack = [];
+      syncHistory();
       if (running) spawnVehicles();
       setStatus(
         formatNetworkSummary(
@@ -490,6 +494,11 @@ renderer.domElement.addEventListener('pointerdown', (e) => {
     if (!raw) return;
     const snap = getSnappedPoint(raw);
     const chosen = new THREE.Vector3(snap.point.x, 0, snap.point.z);
+    // Reject near-duplicate consecutive clicks so invalid control points never accumulate.
+    if (points.length && points[points.length - 1].distanceTo(chosen) < MIN_POINT_SPACING) {
+      setStatus('Point too close to the previous point.');
+      return;
+    }
     points.push(chosen);
     drawPreview(chosen);
     updateSnapIndicator(snap);

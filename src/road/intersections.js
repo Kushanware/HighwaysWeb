@@ -72,6 +72,18 @@ export function snapPointToRoad(point, roads, options = {}) {
   const tolerance = options.tolerance ?? SNAP_TOLERANCE;
   const excludeRoadId = options.excludeRoadId ?? null;
 
+  if (!point || !Number.isFinite(point.x) || !Number.isFinite(point.z)) {
+    return {
+      snapped: false,
+      point: { x: 0, z: 0 },
+      type: null,
+      roadId: null,
+      roadDist: 0,
+      dist: Infinity,
+      score: Infinity,
+    };
+  }
+
   let best = {
     snapped: false,
     point: { x: point.x, z: point.z },
@@ -81,6 +93,8 @@ export function snapPointToRoad(point, roads, options = {}) {
     dist: Infinity,
     score: Infinity,
   };
+
+  if (tolerance <= 0) return best;
 
   for (const road of roads) {
     if (road.id === excludeRoadId || !road.samples || road.samples.length < 2) continue;

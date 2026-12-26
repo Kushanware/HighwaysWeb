@@ -157,6 +157,12 @@ export class RoadNetwork {
     return this.centerMaterials.get(type);
   }
 
+  recalcSpent() {
+    let total = 0;
+    for (const road of this.roads.values()) total += road.cost;
+    this.spent = total;
+  }
+
   /**
    * Create a road record from control points without rebuilding unrelated roads.
    */
@@ -187,16 +193,16 @@ export class RoadNetwork {
     };
 
     this.roads.set(id, road);
-    this.spent += road.cost;
-    this.rebuildAffectedJunctions(new Set([id]));
+    this.recalcSpent();
+    this.rebuildAffectedJunctions(new Set([id]), true);
     return road;
   }
 
   removeRoad(roadId) {
     const road = this.roads.get(roadId);
     if (!road) return false;
-    this.spent = Math.max(0, this.spent - road.cost);
     this.roads.delete(roadId);
+    this.recalcSpent();
 
     const cached = this.roadRenderCache.get(roadId);
     if (cached) {
@@ -204,7 +210,8 @@ export class RoadNetwork {
       this.roadRenderCache.delete(roadId);
     }
 
-    this.rebuildAffectedJunctions(new Set([roadId]));
+    // Always mark studs dirty when a road is removed so isolated road studs never linger.
+    this.rebuildAffectedJunctions(new Set([roadId]), true);
     return true;
   }
 
@@ -212,7 +219,7 @@ export class RoadNetwork {
    * Re-detect intersections and incrementally dispose/rebuild ONLY roads and
    * junctions whose topology, trims, or geometry changed.
    */
-  rebuildAffectedJunctions(forceRoadIds = new Set()) {
+  rebuildAffectedJunctions(forceRoadIds = new Set(), forceStudsDirty = false) {
     const roadList = [...this.roads.values()];
     const { junctions, trimMap } = detectRoadIntersections(roadList);
     this.junctions = junctions;
@@ -228,27 +235,27 @@ export class RoadNetwork {
 
     // Track per-road span-endpoint clearance so lane markings stop before crosswalks/stop lines.
     const clearanceMap = new Map();
-    for (const road of roadList) clearanceMap.set(road.id, new Map());
+    for (const road of roadList) clearanceMap.set(road.id, []);
 
     for (const j of junctions) {
       const isIntersection = j.arms.length >= 3;
       for (const arm of j.arms) {
-        const map = clearanceMap.get(arm.roadId);
-        if (!map) continue;
+        const list = clearanceMap.get(arm.roadId);
+        if (!list) continue;
         const clearance = isIntersection
           ? (arm.spec.hasCrosswalk ? CROSSWALK_DEPTH + CROSSWALK_GAP + STOP_LINE_OFFSET + 0.55 : STOP_LINE_OFFSET + 0.45)
           : 0;
-        map.set(arm.mouthDist.toFixed(2), { clearance, junctionType: j.type });
+        list.push({ dist: arm.mouthDist, clearance, junctionType: j.type });
       }
     }
 
     // 1. Rebuild only roads whose trim signature or endpoint clearances changed.
-    let studsDirty = false;
+    let studsDirty = forceStudsDirty;
     for (const road of roadList) {
       const trims = trimMap.get(road.id) || [];
-      const flags = clearanceMap.get(road.id);
-      const flagSig = [...flags.entries()]
-        .map(([k, v]) => `${k}=${v.clearance.toFixed(2)}`)
+      const flags = clearanceMap.get(road.id) || [];
+      const flagSig = flags
+        .map((f) => `${f.dist.toFixed(2)}=${f.clearance.toFixed(2)}`)
         .sort()
         .join(';');
       const trimSig = `${serializeTrims(trims)}#${flagSig}`;
@@ -532,6 +539,23 @@ export class RoadNetwork {
       this.spent += length * spec.costPerUnit;
     }
     this.nextRoadId = Math.max(this.nextRoadId, maxNumeric + 1);
-    this.rebuildAffectedJunctions(new Set(this.roads.keys()));
+    this.recalcSpent();
+    this.rebuildAffectedJunctions(new Set(this.roads.keys()), true);
+  }
+
+  dispose() {
+    this.clear();
+    for (const mat of this.deckMaterials.values()) mat.dispose();
+    for (const mat of this.shoulderMaterials.values()) mat.dispose();
+    for (const mat of this.edgeMaterials.values()) mat.dispose();
+    for (const mat of this.centerMaterials.values()) mat.dispose();
+    this.deckMaterials.clear();
+    this.shoulderMaterials.clear();
+    this.edgeMaterials.clear();
+    this.centerMaterials.clear();
+    this.whiteDetailMat.dispose();
+    this.laneDashMat.dispose();
+    this.studGeom.dispose();
+    this.studMat.dispose();
   }
 }

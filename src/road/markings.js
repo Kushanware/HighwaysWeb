@@ -56,11 +56,13 @@ function buildOffsetRibbon(samples, lateralOffset, lineWidth, y, edgeNormals = n
   for (let i = 0; i < samples.length - 1; i++) {
     const a = samples[i];
     const b = samples[i + 1];
-    const na = edgeNormals ? edgeNormals[i] : { nx: -a.tz, nz: a.tx, miterScale: 1 };
-    const nb = edgeNormals ? edgeNormals[i + 1] : { nx: -b.tz, nz: b.tx, miterScale: 1 };
+    const na = edgeNormals ? edgeNormals[i] : { nx: -a.tz, nz: a.tx, miterScale: 1, leftScale: 1, rightScale: 1 };
+    const nb = edgeNormals ? edgeNormals[i + 1] : { nx: -b.tz, nz: b.tx, miterScale: 1, leftScale: 1, rightScale: 1 };
 
-    const msA = Math.min(1.6, na.miterScale);
-    const msB = Math.min(1.6, nb.miterScale);
+    const scaleA = lateralOffset >= 0 ? (na.rightScale ?? na.miterScale ?? 1) : (na.leftScale ?? na.miterScale ?? 1);
+    const scaleB = lateralOffset >= 0 ? (nb.rightScale ?? nb.miterScale ?? 1) : (nb.leftScale ?? nb.miterScale ?? 1);
+    const msA = Math.min(1.6, scaleA);
+    const msB = Math.min(1.6, scaleB);
     const ax = a.x + na.nx * lateralOffset * msA;
     const az = a.z + na.nz * lateralOffset * msA;
     const bx = b.x + nb.nx * lateralOffset * msB;
@@ -195,11 +197,22 @@ function sliceLocalSamples(samples, startDist, endDist) {
   return out;
 }
 
+function findEndpointClearance(flags, targetDist, eps = 0.08) {
+  if (!flags) return 0;
+  let best = 0;
+  for (const entry of flags) {
+    if (Math.abs(entry.dist - targetDist) <= eps) {
+      best = Math.max(best, entry.clearance);
+    }
+  }
+  return best;
+}
+
 /**
  * Generate markings and stud placement positions for a single road's un-trimmed spans.
  * Returns { edgeGeometry, centerGeometry, laneGeometry, studPositions }.
  */
-export function generateRoadMarkings(road, spans, endpointJunctionFlags = new Map()) {
+export function generateRoadMarkings(road, spans, endpointJunctionFlags = []) {
   const spec = getRoadSpec(road.type);
   const halfWidth = spec.width * 0.5;
   const edgeOffset = halfWidth * 0.88;
@@ -220,10 +233,8 @@ export function generateRoadMarkings(road, spans, endpointJunctionFlags = new Ma
     }
 
     // Determine clearance if this span end enters a true intersection (not open dead-end).
-    const startFlag = endpointJunctionFlags.get(`${span.start.toFixed(2)}`);
-    const endFlag = endpointJunctionFlags.get(`${span.end.toFixed(2)}`);
-    const startClear = startFlag?.clearance ?? 0;
-    const endClear = endFlag?.clearance ?? 0;
+    const startClear = findEndpointClearance(endpointJunctionFlags, span.start);
+    const endClear = findEndpointClearance(endpointJunctionFlags, span.end);
 
     const innerRange = trimSpanEndDist(span, startClear, endClear);
     if (innerRange) {
