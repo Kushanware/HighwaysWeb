@@ -1,6 +1,10 @@
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import './style.css';
+import { PREVIEW_Y, ROAD_TOP_Y, SNAP_TOLERANCE, getRoadSpec } from './road/constants.js';
+import { buildRoadCurve, evaluateSampleAtDistance } from './road/geometry.js';
+import { snapPointToRoad } from './road/intersections.js';
+import { RoadNetwork } from './road/network.js';
 
 const host = document.querySelector('#canvas');
 const scene = new THREE.Scene();
@@ -210,61 +214,75 @@ for (let j = 0; j < 28; j++) {
   }
 }
 
-// Shared road/preview/vehicle assets.
-const roadGroup = new THREE.Group();
-scene.add(roadGroup);
+// Road network, preview overlays, snapping indicator, and vehicle layer.
+const networkRoot = new THREE.Group();
+scene.add(networkRoot);
+const network = new RoadNetwork(networkRoot);
+
+const vehicleGroup = new THREE.Group();
+scene.add(vehicleGroup);
+
 const previewGroup = new THREE.Group();
 scene.add(previewGroup);
 
+const previewLineMat = new THREE.LineBasicMaterial({ color: 0x1676e5 });
+const previewDotGeom = new THREE.SphereGeometry(0.24, 10, 8);
+const previewDotMat = new THREE.MeshBasicMaterial({ color: 0x1676e5 });
+
+// Visual snapping indicator (ring + core dot, shifts color for endpoint vs mid-road snap).
+const snapGroup = new THREE.Group();
+snapGroup.visible = false;
+const snapRingMat = new THREE.MeshBasicMaterial({
+  color: 0x00d1ff,
+  side: THREE.DoubleSide,
+  transparent: true,
+  opacity: 0.9,
+  depthTest: false,
+});
+const snapDotMat = new THREE.MeshBasicMaterial({
+  color: 0xffffff,
+  depthTest: false,
+});
+const snapRing = new THREE.Mesh(new THREE.RingGeometry(0.62, 0.92, 28), snapRingMat);
+snapRing.rotation.x = -Math.PI / 2;
+const snapCore = new THREE.Mesh(new THREE.CircleGeometry(0.28, 16), snapDotMat);
+snapCore.rotation.x = -Math.PI / 2;
+snapGroup.add(snapRing, snapCore);
+snapGroup.position.y = PREVIEW_Y + 0.04;
+snapGroup.renderOrder = 10;
+scene.add(snapGroup);
+
 const raycaster = new THREE.Raycaster();
 const pointer = new THREE.Vector2();
-const roadMeshes = [];
 
-const edgeMat = new THREE.LineBasicMaterial({ color: 0xd8d0b8 });
-const dashMat = new THREE.LineDashedMaterial({ color: 0xe9dfbd, dashSize: 1.05, gapSize: 0.85 });
-const studGeom = new THREE.SphereGeometry(0.055, 5, 4);
-const studMat = new THREE.MeshBasicMaterial({ color: 0xe7d9a5 });
-const previewLineMat = new THREE.LineBasicMaterial({ color: 0x1676e5 });
-const previewDotGeom = new THREE.SphereGeometry(0.22, 10, 8);
-const previewDotMat = new THREE.MeshBasicMaterial({ color: 0x1676e5 });
 const carGeom = new THREE.BoxGeometry(0.62, 0.36, 1.15);
 const carColors = [0xb94132, 0xe5e2d7, 0x3b6f9d, 0xd6a33d];
+const carHeightCenter = ROAD_TOP_Y + 0.18;
 
 let activeTool = 'select';
 let points = [];
-let selected = null;
+let selectedRoadId = null;
 let running = false;
 let vehicles = [];
-let spent = 0;
 let undoStack = [];
 let redoStack = [];
-
-const costPerUnit = { highway: 3, avenue: 2, street: 1.2 };
-const widths = { highway: 5.8, avenue: 4.2, street: 3.2 };
-const roadColors = { highway: 0x343b46, avenue: 0x414851, street: 0x51575b };
+let activeSnap = null;
 
 function setStatus(s) {
   document.querySelector('#status').textContent = s;
 }
 
 function updateBudget() {
-  document.querySelector('#spent').textContent = '$' + Math.round(spent).toLocaleString('en-US');
-  document.querySelector('#meter').style.width = Math.min(100, (spent / 6400) * 100) + '%';
+  document.querySelector('#spent').textContent = '$' + Math.round(network.spent).toLocaleString('en-US');
+  document.querySelector('#meter').style.width = Math.min(100, (network.spent / 6400) * 100) + '%';
 }
 
 function syncRunButton() {
   document.querySelector('#run').textContent = running ? 'Ⅱ Pause traffic' : '▶ Run traffic';
 }
 
-function snapshot() {
-  return roadMeshes.map((m) => ({
-    pts: m.userData.points.map((p) => p.clone()),
-    type: m.userData.type,
-  }));
-}
-
 function saveUndo() {
-  undoStack.push(snapshot());
+  undoStack.push(network.snapshot());
   if (undoStack.length > 40) undoStack.shift();
   redoStack = [];
   syncHistory();
@@ -282,19 +300,21 @@ function clearPreview() {
   }
 }
 
-function disposeRoad(mesh) {
-  roadGroup.remove(mesh);
-  for (const o of mesh.userData.decor) {
-    roadGroup.remove(o);
-    if (o.isLine) o.geometry.dispose();
+function updateSnapIndicator(snap) {
+  activeSnap = snap && snap.snapped ? snap : null;
+  if (!activeSnap) {
+    snapGroup.visible = false;
+    return;
   }
-  mesh.geometry.dispose();
-  mesh.material.dispose();
+  snapGroup.visible = true;
+  snapGroup.position.set(activeSnap.point.x, PREVIEW_Y + 0.04, activeSnap.point.z);
+  // Distinct color: emerald for endpoint lock, bright cyan for mid-road T-junction snap.
+  snapRingMat.color.setHex(activeSnap.type === 'endpoint' ? 0x22e58b : 0x00d1ff);
 }
 
 function clearVehicles() {
   for (const v of vehicles) {
-    roadGroup.remove(v.mesh);
+    vehicleGroup.remove(v.mesh);
     v.mesh.material.dispose();
   }
   vehicles = [];
@@ -302,10 +322,12 @@ function clearVehicles() {
 
 function spawnVehicles() {
   clearVehicles();
-  roadMeshes.forEach((m) => {
-    const curve = m.userData.curve;
-    const count = Math.max(1, Math.floor(curve.getLength() / 13));
+  const routes = network.getVehicleRoutes();
+  for (const route of routes) {
+    const count = Math.max(1, Math.floor(route.length / 15));
     for (let j = 0; j < count; j++) {
+      const laneIdx = j % route.laneOffsets.length;
+      const laneOffset = route.laneOffsets[laneIdx] * route.dir;
       const mat = new THREE.MeshStandardMaterial({
         color: carColors[Math.floor(Math.random() * carColors.length)],
         roughness: 0.55,
@@ -313,162 +335,47 @@ function spawnVehicles() {
       });
       const car = new THREE.Mesh(carGeom, mat);
       car.castShadow = true;
-      roadGroup.add(car);
-      vehicles.push({ mesh: car, curve, t: Math.random() });
-    }
-  });
-}
-
-function clearRoadMeshes() {
-  for (const m of roadMeshes) disposeRoad(m);
-  roadMeshes.length = 0;
-  selected = null;
-  clearVehicles();
-  spent = 0;
-  updateBudget();
-}
-
-function rebuild(data) {
-  clearRoadMeshes();
-  data.forEach((d) => addRoad(d.pts, d.type, false));
-  if (!roadMeshes.length) {
-    running = false;
-    syncRunButton();
-  } else if (running) {
-    spawnVehicles();
-  }
-}
-
-function addRoad(pts, type, record = true) {
-  if (pts.length < 2) return;
-  if (record) saveUndo();
-
-  const curve = new THREE.CatmullRomCurve3(
-    pts.map((p) => new THREE.Vector3(p.x, 0.18, p.z)),
-    false,
-    'centripetal'
-  );
-  const length = curve.getLength();
-  const w = widths[type];
-  const n = Math.max(32, Math.ceil(length * 2.2));
-  const samples = curve.getPoints(n);
-  const pos = [];
-  const idx = [];
-
-  for (let i = 0; i < samples.length; i++) {
-    const tangent = curve.getTangent(i / n).normalize();
-    const side = new THREE.Vector3(-tangent.z, 0, tangent.x).multiplyScalar(w / 2);
-    const a = samples[i].clone().add(side);
-    const b = samples[i].clone().sub(side);
-    pos.push(a.x, 0.17, a.z, b.x, 0.17, b.z);
-    if (i < n) {
-      const k = i * 2;
-      idx.push(k, k + 1, k + 2, k + 1, k + 3, k + 2);
+      vehicleGroup.add(car);
+      const vehicle = {
+        mesh: car,
+        route,
+        laneOffset,
+        progress: Math.random(),
+        speed: (0.0045 + Math.random() * 0.0012) * (route.lanesPerDirection > 1 ? 1.25 : 0.9),
+      };
+      positionVehicle(vehicle);
+      vehicles.push(vehicle);
     }
   }
-
-  const roadGeom = new THREE.BufferGeometry();
-  roadGeom.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
-  roadGeom.setIndex(idx);
-  roadGeom.computeVertexNormals();
-
-  const mat = new THREE.MeshStandardMaterial({
-    color: roadColors[type],
-    roughness: 0.94,
-    side: THREE.DoubleSide,
-  });
-  const mesh = new THREE.Mesh(roadGeom, mat);
-  mesh.receiveShadow = true;
-  mesh.userData = { points: pts.map((p) => p.clone()), type, curve, decor: [] };
-  roadGroup.add(mesh);
-  roadMeshes.push(mesh);
-
-  const decor = mesh.userData.decor;
-
-  // Continuous edge lines.
-  for (const sideSign of [-1, 1]) {
-    const edge = samples.map((p, i) => {
-      const t = curve.getTangent(i / n);
-      return new THREE.Vector3(p.x - t.z * w * 0.44 * sideSign, 0.205, p.z + t.x * w * 0.44 * sideSign);
-    });
-    const line = new THREE.Line(new THREE.BufferGeometry().setFromPoints(edge), edgeMat);
-    roadGroup.add(line);
-    decor.push(line);
-  }
-
-  // Dashed center line.
-  const centerPts = samples.map((p) => new THREE.Vector3(p.x, 0.207, p.z));
-  const center = new THREE.Line(new THREE.BufferGeometry().setFromPoints(centerPts), dashMat);
-  center.computeLineDistances();
-  roadGroup.add(center);
-  decor.push(center);
-
-  // Additional lane dashes for multi-lane highway.
-  if (type === 'highway') {
-    for (const offset of [-0.95, 0.95]) {
-      const lane = samples.map((p, i) => {
-        const t = curve.getTangent(i / n);
-        return new THREE.Vector3(p.x - t.z * offset, 0.209, p.z + t.x * offset);
-      });
-      const ln = new THREE.Line(new THREE.BufferGeometry().setFromPoints(lane), dashMat);
-      ln.computeLineDistances();
-      roadGroup.add(ln);
-      decor.push(ln);
-    }
-  }
-
-  // Reflective road studs along the edges (shared geometry and material).
-  const step = Math.max(5, Math.floor(n / 24));
-  for (let i = 4; i < samples.length; i += step) {
-    const p = samples[i];
-    const t = curve.getTangent(i / n);
-    for (const s of [-1, 1]) {
-      const stud = new THREE.Mesh(studGeom, studMat);
-      stud.position.set(p.x - t.z * w * 0.44 * s, 0.23, p.z + t.x * w * 0.44 * s);
-      roadGroup.add(stud);
-      decor.push(stud);
-    }
-  }
-
-  spent += length * costPerUnit[type];
-  updateBudget();
-  if (running && record) spawnVehicles();
 }
 
-function removeRoad(mesh) {
-  saveUndo();
-  disposeRoad(mesh);
-  roadMeshes.splice(roadMeshes.indexOf(mesh), 1);
-  if (selected === mesh) selected = null;
-  spent = Math.max(0, spent - mesh.userData.curve.getLength() * costPerUnit[mesh.userData.type]);
-  updateBudget();
-  if (!roadMeshes.length) {
-    clearVehicles();
-    running = false;
-    syncRunButton();
-  } else if (running) {
-    spawnVehicles();
-  }
+function positionVehicle(v) {
+  const { route, laneOffset, progress } = v;
+  const dist =
+    route.dir > 0
+      ? route.startDist + route.length * progress
+      : route.endDist - route.length * progress;
+  const sample = evaluateSampleAtDistance(route.samples, dist);
+  if (!sample) return;
+
+  // Offset perpendicularly into the valid right-hand lane so cars stay inside edges.
+  const nx = -sample.tz;
+  const nz = sample.tx;
+  v.mesh.position.set(sample.x + nx * laneOffset, carHeightCenter, sample.z + nz * laneOffset);
+
+  const tx = sample.tx * route.dir;
+  const tz = sample.tz * route.dir;
+  v.mesh.rotation.y = Math.atan2(tx, tz);
 }
 
-function finishRoad() {
-  if (points.length >= 2) {
-    addRoad(points, document.querySelector('#roadType').value, true);
+function formatNetworkSummary(prefix = '') {
+  const stats = network.getJunctionStats();
+  const parts = [];
+  if (prefix) parts.push(prefix);
+  if (stats.total > 0) {
+    parts.push(`${stats.total} junction${stats.total === 1 ? '' : 's'}`);
   }
-  points = [];
-  clearPreview();
-}
-
-function setTool(t) {
-  activeTool = t;
-  document.querySelectorAll('.tool').forEach((b) => b.classList.toggle('active', b.dataset.tool === t));
-  setStatus(
-    t === 'road' || t === 'curve'
-      ? 'Click terrain to add road points. Right-click or press Esc to finish.'
-      : t === 'delete'
-        ? 'Click a road to delete it.'
-        : 'Select mode: click a road to inspect it.'
-  );
+  return parts.join(' · ');
 }
 
 function setPointerFromEvent(e) {
@@ -482,22 +389,83 @@ function setPointerFromEvent(e) {
 function getGroundPoint(e) {
   setPointerFromEvent(e);
   raycaster.setFromCamera(pointer, camera);
-  return raycaster.intersectObject(ground)[0]?.point;
+  return raycaster.intersectObject(ground)[0]?.point || null;
+}
+
+function getSnappedPoint(rawPoint) {
+  return snapPointToRoad(rawPoint, network.getRoadList(), { tolerance: SNAP_TOLERANCE });
 }
 
 function drawPreview(cursorPoint = null) {
   clearPreview();
   if (!points.length) return;
-  const pts = points.map((p) => new THREE.Vector3(p.x, 0.32, p.z));
-  const linePts = cursorPoint ? [...pts, new THREE.Vector3(cursorPoint.x, 0.32, cursorPoint.z)] : pts;
-  if (linePts.length > 1) {
-    const line = new THREE.Line(new THREE.BufferGeometry().setFromPoints(linePts), previewLineMat);
-    previewGroup.add(line);
+
+  const previewPts = cursorPoint
+    ? [...points, new THREE.Vector3(cursorPoint.x, 0, cursorPoint.z)]
+    : points;
+
+  if (previewPts.length >= 2) {
+    const curveMode = activeTool === 'road' ? 'road' : 'curve';
+    const curve = buildRoadCurve(previewPts, curveMode);
+    if (curve) {
+      const len = curve.getLength();
+      const sampled = curve.getPoints(Math.max(12, Math.ceil(len * 1.4)));
+      const linePts = sampled.map((p) => new THREE.Vector3(p.x, PREVIEW_Y, p.z));
+      previewGroup.add(new THREE.Line(new THREE.BufferGeometry().setFromPoints(linePts), previewLineMat));
+    }
   }
-  for (const p of pts) {
+
+  for (const p of points) {
     const dot = new THREE.Mesh(previewDotGeom, previewDotMat);
-    dot.position.copy(p);
+    dot.position.set(p.x, PREVIEW_Y, p.z);
     previewGroup.add(dot);
+  }
+}
+
+function finishRoad() {
+  if (points.length >= 2) {
+    saveUndo();
+    const type = document.querySelector('#roadType').value;
+    const curveMode = activeTool === 'road' ? 'road' : 'curve';
+    const road = network.addRoad(points, type, curveMode);
+    updateBudget();
+    if (road) {
+      if (running) spawnVehicles();
+      setStatus(
+        formatNetworkSummary(
+          `Built ${getRoadSpec(type).label} (${Math.round(road.length)} m)`
+        )
+      );
+    }
+  }
+  points = [];
+  clearPreview();
+  updateSnapIndicator(null);
+}
+
+function setTool(t) {
+  activeTool = t;
+  document.querySelectorAll('.tool').forEach((b) => b.classList.toggle('active', b.dataset.tool === t));
+  if (t !== 'road' && t !== 'curve') updateSnapIndicator(null);
+  setStatus(
+    t === 'road' || t === 'curve'
+      ? 'Click terrain to place points. Snaps to nearby roads. Right-click or Esc to finish.'
+      : t === 'delete'
+        ? 'Click a road to delete it (junctions update automatically).'
+        : 'Select mode: click a road to inspect it.'
+  );
+}
+
+function restoreSnapshot(snap) {
+  network.restore(snap);
+  selectedRoadId = null;
+  updateBudget();
+  if (!network.roads.size) {
+    clearVehicles();
+    running = false;
+    syncRunButton();
+  } else if (running) {
+    spawnVehicles();
   }
 }
 
@@ -516,36 +484,74 @@ renderer.domElement.addEventListener('contextmenu', (e) => {
 
 renderer.domElement.addEventListener('pointerdown', (e) => {
   if (e.button !== 0) return;
+
   if (activeTool === 'road' || activeTool === 'curve') {
-    const p = getGroundPoint(e);
-    if (!p) return;
-    points.push(new THREE.Vector3(p.x, 0, p.z));
-    drawPreview(p);
+    const raw = getGroundPoint(e);
+    if (!raw) return;
+    const snap = getSnappedPoint(raw);
+    const chosen = new THREE.Vector3(snap.point.x, 0, snap.point.z);
+    points.push(chosen);
+    drawPreview(chosen);
+    updateSnapIndicator(snap);
+    if (snap.snapped) {
+      setStatus(
+        snap.type === 'endpoint'
+          ? 'Snapped to road endpoint. Keep clicking or right-click to finish.'
+          : 'Snapped to road centerline (T-junction). Right-click or Esc to finish.'
+      );
+    }
     return;
   }
+
   setPointerFromEvent(e);
   raycaster.setFromCamera(pointer, camera);
-  const hit = raycaster.intersectObjects(roadMeshes, false)[0];
+  const hit = raycaster.intersectObjects(network.getSelectableMeshes(), false)[0];
   if (hit) {
-    const m = hit.object;
+    const roadId = hit.object.userData.roadId;
     if (activeTool === 'delete') {
-      removeRoad(m);
+      saveUndo();
+      network.removeRoad(roadId);
+      if (selectedRoadId === roadId) selectedRoadId = null;
+      updateBudget();
+      if (!network.roads.size) {
+        clearVehicles();
+        running = false;
+        syncRunButton();
+      } else if (running) {
+        spawnVehicles();
+      }
+      setStatus(formatNetworkSummary('Road deleted'));
       return;
     }
-    selected = m;
-    setStatus(
-      `${m.userData.type.toUpperCase()} · ${m.userData.points.length} points · ${Math.round(m.userData.curve.getLength())} m`
-    );
+
+    selectedRoadId = roadId;
+    const road = network.getRoad(roadId);
+    if (road) {
+      const jCount = road.connectedJunctionIds.length;
+      setStatus(
+        `${road.type.toUpperCase()} · ${road.points.length} points · ${Math.round(road.length)} m · ${jCount} junction${jCount === 1 ? '' : 's'}`
+      );
+    }
   } else {
-    selected = null;
+    selectedRoadId = null;
     if (activeTool === 'select') setStatus('No road selected.');
   }
 });
 
 renderer.domElement.addEventListener('pointermove', (e) => {
-  if ((activeTool === 'road' || activeTool === 'curve') && points.length) {
-    const p = getGroundPoint(e);
-    if (p) drawPreview(p);
+  if (activeTool !== 'road' && activeTool !== 'curve') {
+    if (snapGroup.visible) updateSnapIndicator(null);
+    return;
+  }
+  const raw = getGroundPoint(e);
+  if (!raw) {
+    updateSnapIndicator(null);
+    return;
+  }
+  const snap = getSnappedPoint(raw);
+  updateSnapIndicator(snap);
+  if (points.length) {
+    drawPreview(snap.point);
   }
 });
 
@@ -563,46 +569,55 @@ document.addEventListener('keydown', (e) => {
 
 function undo() {
   if (!undoStack.length) return;
-  redoStack.push(snapshot());
-  rebuild(undoStack.pop());
+  redoStack.push(network.snapshot());
+  restoreSnapshot(undoStack.pop());
   syncHistory();
+  setStatus(formatNetworkSummary('Undid last action'));
 }
 
 function redo() {
   if (!redoStack.length) return;
-  undoStack.push(snapshot());
-  rebuild(redoStack.pop());
+  undoStack.push(network.snapshot());
+  restoreSnapshot(redoStack.pop());
   syncHistory();
+  setStatus(formatNetworkSummary('Redid action'));
 }
 
 document.querySelector('#undo').onclick = undo;
 document.querySelector('#redo').onclick = redo;
 document.querySelector('#clear').onclick = () => {
-  if (!roadMeshes.length) return;
+  if (!network.roads.size) return;
   saveUndo();
-  rebuild([]);
+  restoreSnapshot([]);
+  setStatus('All roads and junctions cleared.');
 };
 
 document.querySelector('#run').onclick = () => {
-  if (!running && !roadMeshes.length) {
+  if (!running && !network.roads.size) {
     setStatus('Build a road first to run traffic.');
     return;
   }
   running = !running;
   syncRunButton();
-  if (running && !vehicles.length) spawnVehicles();
+  if (running) spawnVehicles();
 };
 
+const clock = new THREE.Clock();
 function animate() {
   requestAnimationFrame(animate);
+  const dt = Math.min(0.05, clock.getDelta());
   controls.update();
+
+  if (snapGroup.visible) {
+    const pulse = 1 + Math.sin(performance.now() * 0.008) * 0.14;
+    snapRing.scale.set(pulse, pulse, 1);
+  }
+
   if (running) {
     for (const v of vehicles) {
-      v.t = (v.t + 0.00042) % 1;
-      const p = v.curve.getPointAt(v.t);
-      const t = v.curve.getTangentAt(v.t);
-      v.mesh.position.set(p.x, 0.47, p.z);
-      v.mesh.rotation.y = Math.atan2(t.x, t.z);
+      const spanLen = Math.max(1, v.route.length);
+      v.progress = (v.progress + (v.speed * dt * 60 * 14) / spanLen) % 1;
+      positionVehicle(v);
     }
   }
   renderer.render(scene, camera);
