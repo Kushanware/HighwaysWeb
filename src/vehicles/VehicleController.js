@@ -10,7 +10,7 @@ import { integrateVehicleDynamics } from '../physics/VehicleDynamics.js';
  * conflict reservations, smooth steering, safe lane changes, and 3D pose sync.
  */
 export class VehicleController {
-  constructor({ id, category, props, mesh, route, laneIndex = 0, startS = 0, initialSpeed = 0 }) {
+  constructor({ id, category, props, mesh, route, laneIndex = 0, startS = 0, initialSpeed = 0, rng = Math.random }) {
     this.id = id;
     this.category = category;
     this.props = props;
@@ -36,7 +36,7 @@ export class VehicleController {
     this.yaw = 0;
     this.state = 'driving'; // 'driving' | 'waiting' | 'turning' | 'stopped'
     this.waitTime = 0;
-    this.laneChangeCooldown = 1.5 + Math.random() * 2.0;
+    this.laneChangeCooldown = 1.5 + rng() * 2.0;
     this.finished = false;
     this.distanceTraveled = 0;
 

@@ -2,21 +2,20 @@
 
 - **Last updated:** 2026-12-27
 - **Repository:** `Kushanware/HighwaysWeb` (`main`)
-- **Verified baseline commit:** `9696b3254de2980683fe40553b889028dc81c864`
-- **GSD runtime:** `@opengsd/gsd-core` `1.18.0`
+- **Last pushed commit:** `b8edbe68cfe560f7f7d24c3208c37fffba8032f5`
+- **GSD runtime:** `@opengsd/gsd-core` `1.18.0` (`agents_installed: false`)
 - **Version:** `0.3.0` (Prototype 0.3)
 
 ## Current Position
-- **Completed Milestone:** `M0` — Repository Discovery, Codebase Map (`.planning/codebase/` 7/7 files), & Project Planning
-- **Next Recommended Phase:** `Phase 1.1` (M1 — Deterministic Core: seeded PRNG + fixed-timestep simulation clock under `src/core/`)
-- **Implementation Status:** Ready to plan Phase 1.1 (no Task 04 gameplay code started; no uncommitted `src/` changes)
+- **Completed Milestone:** `M0` — Discovery, Codebase Map, & Roadmap (`b8edbe6`, pushed)
+- **Active Phase:** `Phase 1` (`M1` — Reliable Simulation & Map Foundation) — **Implemented & Unit Tested (38/38 passing, build clean, partial browser check)**; summary at `.planning/phases/01-reliable-simulation-and-map-foundation/01-SUMMARY.md`
+- **Next Action:** User quick manual canvas check (draw 4-way + T-junction, run traffic, test Undo/Redo & Save/Load) → approve commit/push → proceed to **Phase 2 (M2)** or **Phase 3 (M3 Task 04 visual signals/editors)**.
 
-## Verified Baseline Health
-- `npm test`: **30/30 passing** (`tests/road.test.js`, `tests/assets-camera.test.js`, `tests/traffic-physics.test.js`)
-- `npm run build`: **Passing** (`2.07s`, 37 modules, `dist/assets/index-DCcmQ1Lh.js`)
-- Conflict report: `.planning/INGEST-CONFLICTS.md` (`0` blockers, `4` warnings, `4` info)
+## Verified Health (Local Working Tree)
+- `npm test`: **38/38 passing** (`340.4 ms`)
+- `npm run build`: **Passing** (`1.46s`, 43 modules, `dist/assets/index-CaWl6iKn.js`)
+- Live browser check (`http://localhost:5173/`): **0 console errors, 0 warnings, 43/43 requests `200`/`304`**; HUD + `Save`/`Load` empty states verified. Interactive `<canvas>` clicks pending manual user verification.
 
-## Open Notes / Decisions Pending User Confirmation
-- Confirm whether to proceed with **M1 (Phase 1.1–1.4)** first (recommended) or jump directly to **M3 Phase 3.1** (live visual traffic lights) before M1/M2.
-- Reference-game specifics (exact 10 road preset names, 7 elevation level labels, hidden controls) remain TBD until demo/footage verification.
-- Nothing in `.planning/` or `DEVELOPMENT_PROGRESS.md` has been committed or pushed yet — awaiting user approval.
+## Open Notes / Approval Gates
+- All Phase 1 changes are **local and uncommitted** — awaiting explicit user approval before committing/pushing.
+- Keep `DEVELOPMENT_PROGRESS.md` Browser status for Phase 1 as `Partial (HUD/Save/Load)` until manual canvas check confirms multi-lane turns, Undo/Redo on roads, and non-empty Save/Load round-trip.

@@ -26,6 +26,7 @@ export class TrafficVehicleFactory {
       laneIndex,
       startS,
       initialSpeed,
+      rng,
     });
   }
 }

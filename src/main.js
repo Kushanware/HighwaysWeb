@@ -12,11 +12,17 @@ import {
 import { VehicleFactory } from './assets/VehicleAssets.js';
 import { CameraController } from './camera/CameraController.js';
 import { DEFAULT_QUALITY, getGraphicsPreset } from './config/graphics.js';
+import { SimulationClock } from './core/clock.js';
+import { CommandHistory, createSnapshotCommand } from './core/commands.js';
+import { deserializeMap, serializeMap } from './maps/schema.js';
 import { MIN_POINT_SPACING, PREVIEW_Y, SNAP_TOLERANCE, getRoadSpec } from './road/constants.js';
 import { buildRoadCurve } from './road/geometry.js';
 import { snapPointToRoad } from './road/intersections.js';
 import { RoadNetwork } from './road/network.js';
+import { validateNetwork } from './road/validator.js';
 import { TrafficManager } from './traffic/TrafficManager.js';
+
+const MAP_STORAGE_KEY = 'highwaysWeb.savedMap.v1';
 
 const host = document.querySelector('#canvas');
 const scene = new THREE.Scene();
@@ -200,7 +206,11 @@ const trafficManager = new TrafficManager({
   vehicleGroup,
   assetManager,
   roadNetwork: network,
+  seed: 1337,
 });
+
+const simClock = new SimulationClock({ fixedDt: 1 / 60, maxFrameDt: 0.05, maxStepsPerFrame: 6 });
+const commandHistory = new CommandHistory({ maxDepth: 40 });
 
 const previewGroup = new THREE.Group();
 scene.add(previewGroup);
@@ -238,8 +248,6 @@ const pointer = new THREE.Vector2();
 let activeTool = 'select';
 let points = [];
 let selectedRoadId = null;
-let undoStack = [];
-let redoStack = [];
 let activeSnap = null;
 
 function setStatus(s) {
@@ -256,21 +264,26 @@ function syncRunButton() {
 }
 
 function syncHistory() {
-  document.querySelector('#undo').disabled = !undoStack.length;
-  document.querySelector('#redo').disabled = !redoStack.length;
-}
-
-function saveUndo() {
-  undoStack.push(network.snapshot());
-  if (undoStack.length > 40) undoStack.shift();
-  redoStack = [];
-  syncHistory();
+  document.querySelector('#undo').disabled = !commandHistory.canUndo();
+  document.querySelector('#redo').disabled = !commandHistory.canRedo();
 }
 
 function syncEnvironmentToNetwork() {
   envManager.updateRoadClearance(network.getRoadList(), network.junctions);
   trafficManager.rebuild();
+  simClock.setPaused(!trafficManager.running);
   syncRunButton();
+}
+
+function captureNetworkSnapshot() {
+  return serializeMap(network, { name: 'Working Map', seed: trafficManager.rng.initialSeed });
+}
+
+function applyNetworkSnapshot(mapData) {
+  deserializeMap(mapData, network);
+  selectedRoadId = null;
+  updateBudget();
+  syncEnvironmentToNetwork();
 }
 
 function clearPreview() {
@@ -347,19 +360,28 @@ function drawPreview(cursorPoint = null) {
 
 function finishRoad() {
   if (points.length >= 2) {
-    const prevSnapshot = network.snapshot();
     const type = document.querySelector('#roadType').value;
     const curveMode = activeTool === 'road' ? 'road' : 'curve';
-    const road = network.addRoad(points, type, curveMode);
-    updateBudget();
-    if (road) {
-      undoStack.push(prevSnapshot);
-      if (undoStack.length > 40) undoStack.shift();
-      redoStack = [];
+    const ptsCopy = points.map((p) => p.clone());
+    let createdRoad = null;
+
+    const cmd = createSnapshotCommand(
+      `add:${type}`,
+      captureNetworkSnapshot,
+      applyNetworkSnapshot,
+      () => {
+        createdRoad = network.addRoad(ptsCopy, type, curveMode);
+        return Boolean(createdRoad);
+      }
+    );
+
+    const applied = commandHistory.execute(cmd);
+    if (applied && createdRoad) {
+      updateBudget();
       syncHistory();
       syncEnvironmentToNetwork();
       setStatus(
-        formatNetworkSummary(`Built ${getRoadSpec(type).label} (${Math.round(road.length)} m)`)
+        formatNetworkSummary(`Built ${getRoadSpec(type).label} (${Math.round(createdRoad.length)} m)`)
       );
     }
   }
@@ -379,13 +401,6 @@ function setTool(t) {
         ? 'Click a road to delete it (junctions update automatically).'
         : 'Select mode: click a road to inspect it.'
   );
-}
-
-function restoreSnapshot(snap) {
-  network.restore(snap);
-  selectedRoadId = null;
-  updateBudget();
-  syncEnvironmentToNetwork();
 }
 
 function applyQuality(qualityId) {
@@ -454,12 +469,19 @@ renderer.domElement.addEventListener('pointerdown', (e) => {
   if (hit) {
     const roadId = hit.object.userData.roadId;
     if (activeTool === 'delete') {
-      saveUndo();
-      network.removeRoad(roadId);
-      if (selectedRoadId === roadId) selectedRoadId = null;
-      updateBudget();
-      syncEnvironmentToNetwork();
-      setStatus(formatNetworkSummary('Road deleted'));
+      const cmd = createSnapshotCommand(
+        `delete:${roadId}`,
+        captureNetworkSnapshot,
+        applyNetworkSnapshot,
+        () => network.removeRoad(roadId)
+      );
+      if (commandHistory.execute(cmd)) {
+        if (selectedRoadId === roadId) selectedRoadId = null;
+        updateBudget();
+        syncHistory();
+        syncEnvironmentToNetwork();
+        setStatus(formatNetworkSummary('Road deleted'));
+      }
       return;
     }
 
@@ -507,28 +529,83 @@ document.addEventListener('keydown', (e) => {
 });
 
 function undo() {
-  if (!undoStack.length) return;
-  redoStack.push(network.snapshot());
-  restoreSnapshot(undoStack.pop());
+  if (!commandHistory.undo()) return;
   syncHistory();
   setStatus(formatNetworkSummary('Undid last action'));
 }
 
 function redo() {
-  if (!redoStack.length) return;
-  undoStack.push(network.snapshot());
-  restoreSnapshot(redoStack.pop());
+  if (!commandHistory.redo()) return;
   syncHistory();
   setStatus(formatNetworkSummary('Redid action'));
 }
 
+function saveMapToStorage() {
+  try {
+    const payload = serializeMap(network, {
+      name: 'Saved Map',
+      seed: trafficManager.rng.initialSeed,
+    });
+    localStorage.setItem(MAP_STORAGE_KEY, JSON.stringify(payload));
+    setStatus(`Saved map (${payload.roads.length} road${payload.roads.length === 1 ? '' : 's'}, schema v${payload.schemaVersion}).`);
+    return true;
+  } catch (err) {
+    setStatus(`Save failed: ${err.message}`);
+    return false;
+  }
+}
+
+function loadMapFromStorage() {
+  try {
+    const raw = localStorage.getItem(MAP_STORAGE_KEY);
+    if (!raw) {
+      setStatus('No saved map found in browser storage.');
+      return false;
+    }
+    const parsed = JSON.parse(raw);
+    const cmd = createSnapshotCommand(
+      'load-map',
+      captureNetworkSnapshot,
+      applyNetworkSnapshot,
+      () => deserializeMap(parsed, network).ok
+    );
+    if (!commandHistory.execute(cmd)) {
+      setStatus('Saved map is invalid or corrupted.');
+      return false;
+    }
+    updateBudget();
+    syncHistory();
+    syncEnvironmentToNetwork();
+    setStatus(formatNetworkSummary(`Loaded map (${network.roads.size} roads)`));
+    return true;
+  } catch (err) {
+    setStatus(`Load failed: ${err.message}`);
+    return false;
+  }
+}
+
 document.querySelector('#undo').onclick = undo;
 document.querySelector('#redo').onclick = redo;
+document.querySelector('#saveMap').onclick = saveMapToStorage;
+document.querySelector('#loadMap').onclick = loadMapFromStorage;
 document.querySelector('#clear').onclick = () => {
   if (!network.roads.size) return;
-  saveUndo();
-  restoreSnapshot([]);
-  setStatus('All roads and junctions cleared.');
+  const cmd = createSnapshotCommand(
+    'clear',
+    captureNetworkSnapshot,
+    applyNetworkSnapshot,
+    () => {
+      network.clear();
+      return true;
+    }
+  );
+  if (commandHistory.execute(cmd)) {
+    selectedRoadId = null;
+    updateBudget();
+    syncHistory();
+    syncEnvironmentToNetwork();
+    setStatus('All roads and junctions cleared.');
+  }
 };
 
 document.querySelector('#run').onclick = () => {
@@ -538,19 +615,21 @@ document.querySelector('#run').onclick = () => {
   }
   if (trafficManager.running) {
     trafficManager.pause();
+    simClock.setPaused(true);
     setStatus('Traffic paused.');
   } else {
     trafficManager.start();
+    simClock.setPaused(false);
     const s = trafficManager.getStats();
     setStatus(`Traffic running · ${s.activeVehicles} vehicles · ${s.junctionsControlled} controlled junctions`);
   }
   syncRunButton();
 };
 
-const clock = new THREE.Clock();
+const frameClock = new THREE.Clock();
 function animate() {
   requestAnimationFrame(animate);
-  const dt = Math.min(0.05, clock.getDelta());
+  const dt = Math.min(0.05, frameClock.getDelta());
 
   cameraController.update(dt);
   controls.update();
@@ -565,10 +644,26 @@ function animate() {
     snapRing.scale.set(pulse, pulse, 1);
   }
 
-  trafficManager.update(dt);
+  simClock.advance(dt, (fixedDt) => {
+    trafficManager.update(fixedDt);
+  });
   renderer.render(scene, camera);
 }
 animate();
+
+// Expose read-only diagnostics helper for browser inspection without touching internals.
+window.__highwaysWeb = {
+  getState: () => ({
+    roads: network.roads.size,
+    junctions: network.junctions.length,
+    spent: Math.round(network.spent),
+    ticks: simClock.tickCount,
+    traffic: trafficManager.getStats(),
+    validation: validateNetwork(network.getRoadList(), network.junctions, trafficManager.laneManager),
+    canUndo: commandHistory.canUndo(),
+    canRedo: commandHistory.canRedo(),
+  }),
+};
 
 addEventListener('resize', () => {
   camera.aspect = innerWidth / innerHeight;

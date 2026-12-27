@@ -58,7 +58,7 @@ export class JunctionController {
     return arms[stemIdx].id;
   }
 
-  rebuild(junctions) {
+  rebuild(junctions, rng = Math.random) {
     const nextStates = new Map();
     for (const j of junctions) {
       const prev = this.states.get(j.id);
@@ -73,7 +73,7 @@ export class JunctionController {
         phases,
         phaseIndex: prev ? prev.phaseIndex % phases.length : 0,
         stage: prev ? prev.stage : 'green', // 'green' | 'amber' | 'all-red'
-        timer: prev ? prev.timer : Math.random() * 3.0,
+        timer: prev ? prev.timer : rng() * 3.0,
         stemArmId,
         occupants: new Set(), // vehicleId inside junction box
         reservations: new Map(), // connectorId -> Set<vehicleId>

@@ -1,3 +1,5 @@
+import { EventBus } from '../core/events.js';
+import { SeededRNG } from '../core/rng.js';
 import { CollisionSystem } from '../physics/CollisionSystem.js';
 import { TrafficVehicleFactory } from '../vehicles/VehicleFactory.js';
 import { JunctionController } from './JunctionController.js';
@@ -7,14 +9,18 @@ import { TrafficDemand } from './TrafficDemand.js';
 import { TrafficSpawner } from './TrafficSpawner.js';
 
 /**
- * Top-level traffic simulation orchestrator.
+ * Top-level deterministic traffic simulation orchestrator.
  * Owns lane graph, route planner, junction signals/priority, demand pacing,
- * spawner, collision checks, and active VehicleController instances.
+ * seeded RNG, event bus, collision checks, and active VehicleController instances.
  */
 export class TrafficManager {
-  constructor({ vehicleGroup, assetManager, roadNetwork }) {
+  constructor({ vehicleGroup, assetManager, roadNetwork, seed = 1337 }) {
     this.vehicleGroup = vehicleGroup;
     this.roadNetwork = roadNetwork;
+
+    this.rng = new SeededRNG(seed);
+    this._rngFn = () => this.rng.next();
+    this.events = new EventBus();
 
     this.laneManager = new LaneManager();
     this.routePlanner = new RoutePlanner(this.laneManager);
@@ -34,36 +40,110 @@ export class TrafficManager {
     this.spawnTimer = 0;
     this.totalSpawned = 0;
     this.totalCompleted = 0;
+    this.lastRebuildStats = { retained: 0, replanned: 0, removed: 0 };
+  }
+
+  setSeed(seed) {
+    this.rng.reset(seed);
   }
 
   /**
-   * Rebuild the directed lane graph and junction controllers whenever the
-   * player adds, deletes, undoes, redoes, or clears roads.
+   * Rebuild the directed lane graph and junction controllers whenever roads change.
+   * Preserves unaffected vehicles whose current segments remain valid, replans
+   * vehicles whose downstream routes changed, and cleanly removes only impacted ones.
    */
   rebuild() {
     const roads = this.roadNetwork.getRoadList();
     const junctions = this.roadNetwork.junctions;
 
     this.laneManager.build(roads, junctions);
-    this.junctionController.rebuild(junctions);
+    this.junctionController.rebuild(junctions, this._rngFn);
 
-    // Clear existing vehicles cleanly so none drive on removed/stale spans.
-    this.clearVehicles();
     if (!roads.length) {
+      const removed = this.vehicles.length;
+      this.clearVehicles();
       this.running = false;
-      return;
+      this.lastRebuildStats = { retained: 0, replanned: 0, removed };
+      this.events.emit('rebuild', this.lastRebuildStats);
+      return this.lastRebuildStats;
     }
 
-    if (this.running) {
+    let retained = 0;
+    let replanned = 0;
+    let removed = 0;
+
+    for (let i = this.vehicles.length - 1; i >= 0; i--) {
+      const v = this.vehicles[i];
+      const curSeg = v.getCurrentSegment();
+      const freshCur = curSeg ? this.laneManager.getSegment(curSeg.id) : null;
+
+      // Remove only if current segment disappeared, changed length, or vehicle is past end.
+      if (
+        !freshCur ||
+        Math.abs(freshCur.length - curSeg.length) > 0.05 ||
+        v.s >= freshCur.length - 1e-4
+      ) {
+        this._removeVehicleAt(i);
+        removed += 1;
+        continue;
+      }
+
+      // Check whether the rest of the vehicle's planned route is still valid & unchanged.
+      const remainingRoute = v.route.slice(v.segmentIndex);
+      let routeIntact = true;
+      const reboundRoute = [];
+      for (const seg of remainingRoute) {
+        const fresh = this.laneManager.getSegment(seg.id);
+        if (!fresh || Math.abs(fresh.length - seg.length) > 0.05) {
+          routeIntact = false;
+          break;
+        }
+        reboundRoute.push(fresh);
+      }
+
+      if (routeIntact) {
+        v.route = reboundRoute;
+        v.segmentIndex = 0;
+        if (freshCur.kind === 'connector') {
+          this.junctionController.reserve(freshCur.junctionId, freshCur, v.id);
+        }
+        retained += 1;
+        continue;
+      }
+
+      // If vehicle is on an untouched lane segment, replan downstream without losing position.
+      if (freshCur.kind === 'lane') {
+        const newRoute = this.routePlanner.planTrip(freshCur, v.targetLaneIndex, {
+          maxHops: 6,
+          rng: this._rngFn,
+        });
+        if (newRoute.length) {
+          v.route = newRoute;
+          v.segmentIndex = 0;
+          replanned += 1;
+          continue;
+        }
+      }
+
+      // Otherwise remove cleanly so no vehicle stalls on an invalid connector.
+      this._removeVehicleAt(i);
+      removed += 1;
+    }
+
+    if (this.running && this.vehicles.length === 0) {
       this.seedInitialTraffic();
     }
+
+    this.lastRebuildStats = { retained, replanned, removed };
+    this.events.emit('rebuild', this.lastRebuildStats);
+    return this.lastRebuildStats;
   }
 
   seedInitialTraffic() {
     const target = this.demand.getTargetVehicleCount(this.roadNetwork.getRoadList());
     const initialCount = Math.min(target, Math.max(2, Math.ceil(target * 0.65)));
     for (let i = 0; i < initialCount; i++) {
-      const v = this.spawner.trySpawn(this.vehicles, { initialScatter: true });
+      const v = this.spawner.trySpawn(this.vehicles, { initialScatter: true, rng: this._rngFn });
       if (!v) break;
       this._registerVehicle(v);
     }
@@ -114,11 +194,14 @@ export class TrafficManager {
     this.running = false;
   }
 
-  reset() {
+  reset(seed = this.rng.initialSeed) {
     this.running = false;
     this.clearVehicles();
+    this.rng.reset(seed);
+    this.vehicleFactory.nextId = 1;
     this.totalSpawned = 0;
     this.totalCompleted = 0;
+    this.lastRebuildStats = { retained: 0, replanned: 0, removed: 0 };
   }
 
   setDensity(density) {
@@ -139,7 +222,10 @@ export class TrafficManager {
     if (Number.isFinite(interval)) {
       this.spawnTimer += safeDt;
       if (this.spawnTimer >= interval) {
-        const spawned = this.spawner.trySpawn(this.vehicles, { initialScatter: false });
+        const spawned = this.spawner.trySpawn(this.vehicles, {
+          initialScatter: false,
+          rng: this._rngFn,
+        });
         if (spawned) {
           this._registerVehicle(spawned);
         }
@@ -176,6 +262,7 @@ export class TrafficManager {
     }
     return {
       running: this.running,
+      seed: this.rng.initialSeed,
       activeVehicles: this.vehicles.length,
       waitingAtJunctions: waiting,
       avgSpeed: this.vehicles.length ? speedSum / this.vehicles.length : 0,
@@ -184,6 +271,7 @@ export class TrafficManager {
       totalCompleted: this.totalCompleted,
       laneSegments: this.laneManager.laneSegments.length,
       connectors: this.laneManager.connectors.length,
+      lastRebuildStats: { ...this.lastRebuildStats },
     };
   }
 }
