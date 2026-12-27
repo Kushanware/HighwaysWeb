@@ -351,8 +351,8 @@ function pushQuad(positions, uvs, indices, a, b, c, d, ua, ub, uc, ud) {
  * Smooth valid curves pass unaffected; extreme sharp bends or hairpins are rejected
  * with diagnostic details so invalid geometry never enters the network.
  */
-export function validateRoadCurve(points, type = 'street', curveMode = 'curve') {
-  const spec = getRoadSpec(type);
+export function validateRoadCurve(points, type = 'street', curveMode = 'curve', overrides = null) {
+  const spec = getRoadSpec(type, overrides);
   const requiredRadius = spec.minTurnRadius ?? Math.max(4.0, spec.width * 1.4);
   const clean = sanitizeControlPoints(points);
   if (clean.length < 2) {
@@ -377,8 +377,13 @@ export function validateRoadCurve(points, type = 'street', curveMode = 'curve') 
       if (l1 < 1e-4 || l2 < 1e-4) continue;
       const cos = Math.max(-1, Math.min(1, (v1x * v2x + v1z * v2z) / (l1 * l2)));
       const turnAngle = Math.acos(cos);
-      // Reject acute switchbacks/V-bends tighter than ~110 degrees (turning > 70 deg in one step on highways, 95 deg on streets).
-      const maxAngle = type === 'highway' ? 1.15 : type === 'avenue' ? 1.55 : 1.85;
+      // Reject acute switchbacks/V-bends tighter than category limits.
+      const maxAngle =
+        spec.category === 'highway'
+          ? 1.15
+          : spec.category === 'arterial' || spec.category === 'collector'
+            ? 1.55
+            : 1.85;
       if (turnAngle > maxAngle) {
         return {
           valid: false,
@@ -658,7 +663,7 @@ export function mergeBufferGeometriesSimple(geometries) {
  * sample slices for markings and vehicles.
  */
 export function buildRoadGeometry(road, trimIntervals = [], junctionMouthDists = []) {
-  const spec = getRoadSpec(road.type);
+  const spec = road.spec || getRoadSpec(road.type, road.forwardLanes !== undefined || road.reverseLanes !== undefined || road.laneWidth !== undefined ? road : null);
   const spanIntervals = computeVisibleSpans(road.length, trimIntervals);
   const spanData = [];
   const deckGeoms = [];

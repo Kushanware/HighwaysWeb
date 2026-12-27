@@ -40,7 +40,7 @@ M0 (Discovery & Planning) [COMPLETE]
 - **Phase 1.4 — Targeted Traffic Rebuild & Task 03.1 Browser Check:** Upgrade `TrafficManager.rebuild()` to retain unaffected vehicles when roads change; perform dedicated browser verification of Task 03.1 lane turns & reservations.
 - *Acceptance Criteria:* Determinism unit test passes with seeded RNG; schema round-trip preserves exact network & budget; topology validator catches bad IDs; browser confirms smooth 4-way/T-junction turning.
 
-### Phase 2: M2 — Road Catalogue & Advanced Road Editor
+### Phase 2: M2 — Road Catalogue & Advanced Road Editor `[IMPLEMENTED — UNIT TESTED / BROWSER PENDING]`
 *Dependencies:* M1
 - **Phase 2.1 — Data-Driven Road Catalogue:** Replace hardcoded 3-type `constants.js` specs with extensible catalogue supporting 10 presets (keep existing `highway`, `avenue`, `street`; mark unverified reference names TBD).
 - **Phase 2.2 — Independent Directional Lanes:** Per-direction lane arrays (two-way, one-way fwd/rev, asymmetric e.g. `3+2`), unifying geometry & markings from the same lane definition.

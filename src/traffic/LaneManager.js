@@ -34,28 +34,21 @@ export function classifyTurnDirection(inDir, outDir) {
  */
 export function computeLaneMovementPairs(inCount, outCount, turnType) {
   if (turnType === 'u-turn') return [];
+  if (inCount < 1 || outCount < 1) return [];
   if (inCount === 1 && outCount === 1) return [[0, 0]];
 
-  if (inCount === 2 && outCount === 2) {
-    if (turnType === 'straight') return [[0, 0], [1, 1]];
-    if (turnType === 'right') return [[1, 1]];
+  if (inCount === outCount) {
+    if (turnType === 'right') return [[inCount - 1, outCount - 1]];
     if (turnType === 'left') return [[0, 0]];
-    return [[0, 0], [1, 1]];
+    const pairs = [];
+    for (let i = 0; i < inCount; i++) pairs.push([i, i]);
+    return pairs;
   }
 
-  if (inCount === 2 && outCount === 1) {
-    if (turnType === 'right') return [[1, 0]];
-    if (turnType === 'left') return [[0, 0]];
-    return [[0, 0], [1, 0]];
-  }
+  if (turnType === 'right') return [[inCount - 1, outCount - 1]];
+  if (turnType === 'left') return [[0, 0]];
 
-  if (inCount === 1 && outCount === 2) {
-    if (turnType === 'right') return [[0, 1]];
-    if (turnType === 'left') return [[0, 0]];
-    return [[0, 0], [0, 1]];
-  }
-
-  // General N->M fallback: map monotonically without crossing lanes unnecessarily.
+  // General N->M straight/diagonal fallback: map monotonically without crossing lanes unnecessarily.
   const pairs = [];
   const count = Math.max(inCount, outCount);
   for (let i = 0; i < count; i++) {
@@ -233,9 +226,17 @@ export class LaneManager {
       return null;
     };
 
-    // 1. Build directed lane segments for every visible road span.
+    // 1. Build directed lane segments for every visible road span respecting cross-section.
     for (const road of roads) {
-      const spec = getRoadSpec(road.type);
+      const spec =
+        road.spec ||
+        getRoadSpec(
+          road.type,
+          road.forwardLanes !== undefined || road.reverseLanes !== undefined || road.laneWidth !== undefined
+            ? road
+            : null
+        );
+      const cs = spec.crossSection;
       const speedLimit = getRoadSpeedLimit(road.type);
 
       for (let si = 0; si < (road.spans || []).length; si++) {
@@ -244,7 +245,11 @@ export class LaneManager {
         const length = span.end - span.start;
         if (length < 2.2) continue;
 
-        for (const dir of [+1, -1]) {
+        const directions = [];
+        if (cs.forwardLanes > 0) directions.push({ dir: +1, offsets: cs.forwardOffsets });
+        if (cs.reverseLanes > 0) directions.push({ dir: -1, offsets: cs.reverseOffsets });
+
+        for (const { dir, offsets } of directions) {
           const id = `${road.id}:s${si}:${dir > 0 ? 'fwd' : 'rev'}`;
           const startInfo =
             dir > 0
@@ -266,7 +271,7 @@ export class LaneManager {
             endDist: span.end,
             length,
             speedLimit,
-            laneOffsets: [...spec.laneOffsets],
+            laneOffsets: [...offsets],
             samples: span.samples,
             startJunctionId: startInfo ? startInfo.junction.id : null,
             startArmId: startInfo ? startInfo.arm.id : null,

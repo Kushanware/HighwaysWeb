@@ -213,8 +213,16 @@ function findEndpointClearance(flags, targetDist, eps = 0.08) {
  * Returns { edgeGeometry, centerGeometry, laneGeometry, studPositions }.
  */
 export function generateRoadMarkings(road, spans, endpointJunctionFlags = []) {
-  const spec = getRoadSpec(road.type);
-  const halfWidth = spec.width * 0.5;
+  const spec =
+    road.spec ||
+    getRoadSpec(
+      road.type,
+      road.forwardLanes !== undefined || road.reverseLanes !== undefined || road.laneWidth !== undefined
+        ? road
+        : null
+    );
+  const cs = spec.crossSection;
+  const halfWidth = cs.halfWidth;
   const edgeOffset = halfWidth * 0.88;
 
   const edgeGeoms = [];
@@ -241,45 +249,58 @@ export function generateRoadMarkings(road, spans, endpointJunctionFlags = []) {
       const [isDist, ieDist] = innerRange;
       const innerSamples = sliceLocalSamples(span.samples, isDist, ieDist);
 
-      // 2. Centerline separation markings per road type.
-      if (spec.centerStyle === 'double-yellow') {
-        for (const sign of [-1, 1]) {
-          const g = buildOffsetRibbon(innerSamples, 0.14 * sign, spec.centerLineWidth, MARKING_Y);
+      // 2. Centerline separation markings placed at exact cross-section divider offset
+      //    (omitted on one-way roads where centerDividerOffset is null).
+      if (cs.centerDividerOffset !== null && spec.centerStyle !== 'none') {
+        const cOff = cs.centerDividerOffset;
+        if (spec.centerStyle === 'double-yellow') {
+          for (const sign of [-1, 1]) {
+            const g = buildOffsetRibbon(
+              innerSamples,
+              cOff + 0.14 * sign,
+              spec.centerLineWidth,
+              MARKING_Y,
+              normals.length === innerSamples.length ? normals : null
+            );
+            if (g) centerGeoms.push(g);
+          }
+        } else if (spec.centerStyle === 'solid-yellow') {
+          const g = buildOffsetRibbon(
+            innerSamples,
+            cOff,
+            spec.centerLineWidth,
+            MARKING_Y,
+            normals.length === innerSamples.length ? normals : null
+          );
           if (g) centerGeoms.push(g);
-        }
-      } else if (spec.centerStyle === 'solid-yellow') {
-        const g = buildOffsetRibbon(innerSamples, 0, spec.centerLineWidth, MARKING_Y);
-        if (g) centerGeoms.push(g);
-      } else {
-        const g = buildDashedRibbon(
-          span.samples,
-          isDist,
-          ieDist,
-          0,
-          spec.centerLineWidth,
-          spec.dashLength,
-          spec.dashGap,
-          MARKING_Y
-        );
-        if (g) centerGeoms.push(g);
-      }
-
-      // 3. Multi-lane dashed white separators for Highway (2 lanes each way).
-      if (spec.hasLaneDividers) {
-        const dividerOffset = halfWidth * 0.46;
-        for (const sign of [-1, 1]) {
+        } else {
           const g = buildDashedRibbon(
             span.samples,
             isDist,
             ieDist,
-            dividerOffset * sign,
-            0.11,
+            cOff,
+            spec.centerLineWidth,
             spec.dashLength,
             spec.dashGap,
             MARKING_Y
           );
-          if (g) laneGeoms.push(g);
+          if (g) centerGeoms.push(g);
         }
+      }
+
+      // 3. Within-carriageway dashed white lane separators (supports 2+2, 3+2, 2+0, etc.).
+      for (const divOff of cs.laneDividerOffsets) {
+        const g = buildDashedRibbon(
+          span.samples,
+          isDist,
+          ieDist,
+          divOff,
+          0.11,
+          spec.dashLength,
+          spec.dashGap,
+          MARKING_Y
+        );
+        if (g) laneGeoms.push(g);
       }
     }
 
@@ -440,11 +461,22 @@ export function generateJunctionMarkings(junction, fillets) {
         if (cwGeom) detailGeoms.push(cwGeom);
       }
 
-      // 3. Solid white stop line across the incoming (right-hand) lane(s).
-      if (isStopArm && remainingLen > stopDist + 0.8) {
+      // 3. Solid white stop line across ONLY actual incoming lane(s) (skips outgoing-only one-way arms).
+      const cs = arm.spec.crossSection;
+      const hasIncomingLanes =
+        arm.travelSign > 0 ? arm.spec.reverseLanes > 0 : arm.spec.forwardLanes > 0;
+      if (isStopArm && hasIncomingLanes && remainingLen > stopDist + 0.8) {
         const lineHalfDepth = 0.17;
-        const innerLat = 0.14;
         const outerLat = half * 0.88;
+        let innerLat;
+        if (!cs || cs.isOneWay) {
+          innerLat = -outerLat;
+        } else {
+          // Align inner end with the cross-section's shifted median/centerline.
+          const dividerInIncomingFrame =
+            arm.travelSign > 0 ? -cs.centerDividerOffset : cs.centerDividerOffset;
+          innerLat = dividerInIncomingFrame + 0.14;
+        }
         const sx = arm.mouthCenter.x + dx * stopDist;
         const sz = arm.mouthCenter.z + dz * stopDist;
 

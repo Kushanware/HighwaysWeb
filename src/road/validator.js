@@ -1,3 +1,4 @@
+import { hasRoadPreset } from './catalogue.js';
 import { MIN_SPAN_LENGTH } from './constants.js';
 
 const MIN_ROUTABLE_SPAN = 2.2;
@@ -41,6 +42,18 @@ export function validateNetwork(roads, junctions = [], laneManager = null) {
 
     if (!Number.isFinite(road.length) || road.length <= 0) {
       errors.push(`Road ${road.id} has invalid length: ${road.length}`);
+    }
+
+    if (road.type && !hasRoadPreset(road.type)) {
+      errors.push(`Road ${road.id} has unknown preset type: ${road.type}`);
+    }
+
+    if (road.forwardLanes !== undefined || road.reverseLanes !== undefined) {
+      const f = road.forwardLanes ?? 0;
+      const r = road.reverseLanes ?? 0;
+      if (f < 0 || r < 0 || f + r < 1) {
+        errors.push(`Road ${road.id} has invalid directional lane counts: ${f}+${r}`);
+      }
     }
 
     for (let si = 0; si < (road.spans || []).length; si++) {

@@ -7,7 +7,7 @@
     "dev": "vite --host 0.0.0.0",
     "build": "vite build",
     "preview": "vite preview --host 0.0.0.0",
-    "test": "node --test tests/road.test.js tests/assets-camera.test.js tests/traffic-physics.test.js tests/core-schema.test.js"
+    "test": "node --test tests/road.test.js tests/assets-camera.test.js tests/traffic-physics.test.js tests/core-schema.test.js tests/road-catalogue.test.js tests/cross-section.test.js tests/road-editing.test.js tests/road-editing-tools.test.js"
   },
   "dependencies": {
     "three": "^0.180.0"

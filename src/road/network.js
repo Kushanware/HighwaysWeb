@@ -1,9 +1,12 @@
 import * as THREE from 'three';
+import { computeRoadCost, getRoadPreset, listRoadPresets } from './catalogue.js';
+import { clampLaneCount } from './crossSection.js';
 import {
   CROSSWALK_DEPTH,
   CROSSWALK_GAP,
   STOP_LINE_OFFSET,
   STUD_Y,
+  buildRoadSpec,
   getRoadSpec,
 } from './constants.js';
 import {
@@ -11,6 +14,7 @@ import {
   buildRoadGeometry,
   sampleRoadPath,
   sanitizeControlPoints,
+  validateRoadCurve,
 } from './geometry.js';
 import {
   detectFourWayJunctions,
@@ -105,23 +109,60 @@ export class RoadNetwork {
     this.shoulderTexture = shoulderMap;
     for (const [type, maps] of Object.entries(asphaltMapsByType)) {
       this.asphaltTextures.set(type, maps);
-      const mat = this._getDeckMaterial(type);
-      mat.color.setHex(0xffffff);
-      mat.map = maps.map || null;
-      mat.bumpMap = maps.bumpMap || null;
-      mat.bumpScale = 0.025;
-      mat.roughnessMap = maps.roughnessMap || null;
-      mat.roughness = 0.95;
-      mat.needsUpdate = true;
     }
-    if (shoulderMap) {
-      for (const type of ['highway', 'avenue', 'street']) {
-        const sMat = this._getShoulderMaterial(type);
+
+    // Apply matching category asphalt & shoulder textures across ALL catalogue presets.
+    for (const preset of listRoadPresets()) {
+      const maps = this._resolveAsphaltMaps(preset);
+      if (maps) {
+        const mat = this._getDeckMaterial(preset.id);
+        mat.color.setHex(0xffffff);
+        mat.map = maps.map || null;
+        mat.bumpMap = maps.bumpMap || null;
+        mat.bumpScale = 0.025;
+        mat.roughnessMap = maps.roughnessMap || null;
+        mat.roughness = 0.95;
+        mat.needsUpdate = true;
+      }
+      if (shoulderMap) {
+        const sMat = this._getShoulderMaterial(preset.id);
         sMat.map = shoulderMap;
         sMat.roughness = 0.98;
         sMat.needsUpdate = true;
       }
     }
+  }
+
+  _resolveAsphaltMaps(preset) {
+    if (this.asphaltTextures.has(preset.id)) return this.asphaltTextures.get(preset.id);
+    if (preset.category === 'highway') return this.asphaltTextures.get('highway') || null;
+    if (preset.category === 'arterial' || preset.category === 'collector') {
+      return this.asphaltTextures.get('avenue') || null;
+    }
+    return this.asphaltTextures.get('street') || null;
+  }
+
+  _buildRoadAttributes(type, length, overrides = {}) {
+    const preset = getRoadPreset(type);
+    const hasFwd = overrides.forwardLanes !== undefined && overrides.forwardLanes !== null;
+    const hasRev = overrides.reverseLanes !== undefined && overrides.reverseLanes !== null;
+    let forwardLanes = hasFwd ? clampLaneCount(overrides.forwardLanes) : preset.defaultForwardLanes;
+    let reverseLanes = hasRev ? clampLaneCount(overrides.reverseLanes) : preset.defaultReverseLanes;
+    if (forwardLanes + reverseLanes < 1) forwardLanes = 1;
+    const laneWidth =
+      Number.isFinite(overrides.laneWidth) && overrides.laneWidth > 0
+        ? overrides.laneWidth
+        : preset.laneWidth;
+
+    const spec = buildRoadSpec(type, { forwardLanes, reverseLanes, laneWidth });
+    return {
+      spec,
+      crossSection: spec.crossSection,
+      forwardLanes: spec.crossSection.forwardLanes,
+      reverseLanes: spec.crossSection.reverseLanes,
+      laneWidth: spec.crossSection.laneWidth,
+      cost: computeRoadCost(preset, length, spec.crossSection.forwardLanes, spec.crossSection.reverseLanes),
+    };
   }
 
   _getDeckMaterial(type) {
@@ -196,7 +237,7 @@ export class RoadNetwork {
   /**
    * Create a road record from control points without rebuilding unrelated roads.
    */
-  addRoad(points, type, curveMode = 'curve', explicitId = null) {
+  addRoad(points, type, curveMode = 'curve', explicitId = null, overrides = {}) {
     const cleanPts = sanitizeControlPoints(points);
     if (cleanPts.length < 2) return null;
 
@@ -207,7 +248,7 @@ export class RoadNetwork {
 
     const samples = sampleRoadPath(curve, length);
     const id = explicitId || `road_${this.nextRoadId++}`;
-    const spec = getRoadSpec(type);
+    const attrs = this._buildRoadAttributes(type, length, overrides);
 
     const road = {
       id,
@@ -217,7 +258,8 @@ export class RoadNetwork {
       curve,
       length,
       samples,
-      cost: length * spec.costPerUnit,
+      elevationLevel: overrides.elevationLevel ?? 0,
+      ...attrs,
       spans: [],
       connectedJunctionIds: [],
     };
@@ -226,6 +268,116 @@ export class RoadNetwork {
     this.recalcSpent();
     this.rebuildAffectedJunctions(new Set([id]), true);
     return road;
+  }
+
+  /**
+   * Non-destructively update road preset, directional lane counts, or lane width
+   * while preserving the stable logical `road.id`.
+   */
+  updateRoadProperties(roadId, patch = {}) {
+    const road = this.roads.get(roadId);
+    if (!road || !patch || typeof patch !== 'object') return false;
+
+    const nextType = patch.type ?? road.type;
+    const typeChanged = nextType !== road.type;
+    const preset = getRoadPreset(nextType);
+
+    let nextFwd =
+      patch.forwardLanes !== undefined
+        ? clampLaneCount(patch.forwardLanes)
+        : typeChanged && patch.reverseLanes === undefined
+          ? preset.defaultForwardLanes
+          : road.forwardLanes;
+    let nextRev =
+      patch.reverseLanes !== undefined
+        ? clampLaneCount(patch.reverseLanes)
+        : typeChanged && patch.forwardLanes === undefined
+          ? preset.defaultReverseLanes
+          : road.reverseLanes;
+
+    if (nextFwd + nextRev < 1) return false;
+
+    const nextLaneWidth =
+      patch.laneWidth !== undefined && Number.isFinite(patch.laneWidth) && patch.laneWidth > 0
+        ? patch.laneWidth
+        : typeChanged
+          ? preset.laneWidth
+          : road.laneWidth;
+
+    const noOp =
+      nextType === road.type &&
+      nextFwd === road.forwardLanes &&
+      nextRev === road.reverseLanes &&
+      Math.abs(nextLaneWidth - road.laneWidth) < 1e-6;
+    if (noOp) return false;
+
+    const attrs = this._buildRoadAttributes(nextType, road.length, {
+      forwardLanes: nextFwd,
+      reverseLanes: nextRev,
+      laneWidth: nextLaneWidth,
+    });
+
+    road.type = nextType;
+    Object.assign(road, attrs);
+    this.recalcSpent();
+    this.rebuildAffectedJunctions(new Set([roadId]), true);
+    return true;
+  }
+
+  /**
+   * Non-destructively replace control points/curve mode while preserving `road.id`.
+   */
+  updateRoadPoints(roadId, nextPoints, curveMode = null) {
+    const road = this.roads.get(roadId);
+    if (!road) return false;
+    const mode = curveMode ?? road.curveMode;
+    const cleanPts = sanitizeControlPoints(nextPoints);
+    if (cleanPts.length < 2) return false;
+
+    const validation = validateRoadCurve(cleanPts, road.type, mode, road);
+    if (!validation.valid) return false;
+
+    const curve = buildRoadCurve(cleanPts, mode);
+    if (!curve) return false;
+    const length = curve.getLength();
+    if (length < 0.5) return false;
+
+    const samples = sampleRoadPath(curve, length);
+    const attrs = this._buildRoadAttributes(road.type, length, {
+      forwardLanes: road.forwardLanes,
+      reverseLanes: road.reverseLanes,
+      laneWidth: road.laneWidth,
+    });
+
+    road.curveMode = mode;
+    road.points = cleanPts.map((p) => p.clone());
+    road.curve = curve;
+    road.length = length;
+    road.samples = samples;
+    Object.assign(road, attrs);
+    this.recalcSpent();
+    this.rebuildAffectedJunctions(new Set([roadId]), true);
+    return true;
+  }
+
+  /**
+   * Flip directional flow of a road while preserving `road.id`.
+   * Swaps forward/reverse lane counts for asymmetric & one-way roads.
+   */
+  flipRoadDirection(roadId) {
+    const road = this.roads.get(roadId);
+    if (!road) return false;
+    const nextFwd = road.reverseLanes;
+    const nextRev = road.forwardLanes;
+    if (nextFwd === road.forwardLanes && nextRev === road.reverseLanes) {
+      // For symmetric two-way roads, reverse control-point order in place.
+      const reversed = [...road.points].reverse();
+      return this.updateRoadPoints(roadId, reversed, road.curveMode);
+    }
+    return this.updateRoadProperties(roadId, {
+      forwardLanes: nextFwd,
+      reverseLanes: nextRev,
+    });
   }
 
   removeRoad(roadId) {
@@ -288,7 +440,8 @@ export class RoadNetwork {
         .map((f) => `${f.dist.toFixed(2)}=${f.clearance.toFixed(2)}`)
         .sort()
         .join(';');
-      const trimSig = `${serializeTrims(trims)}#${flagSig}`;
+      const specSig = `${road.type}:${road.forwardLanes}+${road.reverseLanes}@${road.laneWidth}`;
+      const trimSig = `${specSig}|${serializeTrims(trims)}#${flagSig}`;
 
       const prev = this.roadRenderCache.get(road.id);
       if (prev && prev.trimSig === trimSig && !forceRoadIds.has(road.id)) {
@@ -492,23 +645,34 @@ export class RoadNetwork {
   getVehicleRoutes() {
     const routes = [];
     for (const road of this.roads.values()) {
-      const spec = getRoadSpec(road.type);
-      const laneOffsets = spec.laneOffsets || [spec.width * 0.25];
+      const spec = road.spec || getRoadSpec(road.type, road);
+      const cs = spec.crossSection;
       for (const span of road.spans) {
         if (span.samples.length < 2 || span.end - span.start < 3.5) continue;
-        for (const dir of [+1, -1]) {
-          // Right-hand driving: positive travel direction offsets +normal, reverse offsets -normal.
-          const offsetMag = laneOffsets[0];
+        if (cs.forwardLanes > 0) {
           routes.push({
             roadId: road.id,
             samples: span.samples,
             length: span.end - span.start,
             startDist: span.start,
             endDist: span.end,
-            dir,
-            laneOffset: offsetMag * dir,
-            lanesPerDirection: spec.lanesPerDirection,
-            laneOffsets,
+            dir: +1,
+            laneOffset: cs.forwardOffsets[0],
+            lanesPerDirection: cs.forwardLanes,
+            laneOffsets: [...cs.forwardOffsets],
+          });
+        }
+        if (cs.reverseLanes > 0) {
+          routes.push({
+            roadId: road.id,
+            samples: span.samples,
+            length: span.end - span.start,
+            startDist: span.start,
+            endDist: span.end,
+            dir: -1,
+            laneOffset: -cs.reverseOffsets[0],
+            lanesPerDirection: cs.reverseLanes,
+            laneOffsets: [...cs.reverseOffsets],
           });
         }
       }
@@ -521,6 +685,10 @@ export class RoadNetwork {
       id: r.id,
       type: r.type,
       curveMode: r.curveMode,
+      elevationLevel: r.elevationLevel ?? 0,
+      forwardLanes: r.forwardLanes,
+      reverseLanes: r.reverseLanes,
+      laneWidth: r.laneWidth,
       points: r.points.map((p) => ({ x: p.x, z: p.z })),
     }));
   }
@@ -553,8 +721,12 @@ export class RoadNetwork {
       const length = curve.getLength();
       if (length < 0.5) continue;
       const samples = sampleRoadPath(curve, length);
-      const spec = getRoadSpec(d.type);
       const id = d.id || `road_${++maxNumeric}`;
+      const attrs = this._buildRoadAttributes(d.type, length, {
+        forwardLanes: d.forwardLanes,
+        reverseLanes: d.reverseLanes,
+        laneWidth: d.laneWidth,
+      });
       this.roads.set(id, {
         id,
         type: d.type,
@@ -563,11 +735,12 @@ export class RoadNetwork {
         curve,
         length,
         samples,
-        cost: length * spec.costPerUnit,
+        elevationLevel: d.elevationLevel ?? 0,
+        ...attrs,
         spans: [],
         connectedJunctionIds: [],
       });
-      this.spent += length * spec.costPerUnit;
+      this.spent += attrs.cost;
     }
     this.nextRoadId = Math.max(this.nextRoadId, maxNumeric + 1);
     this.recalcSpent();

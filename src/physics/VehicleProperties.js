@@ -1,4 +1,5 @@
 import { VEHICLE_CATEGORIES } from '../assets/VehicleAssets.js';
+import { ROAD_PRESETS, getRoadPreset } from '../road/catalogue.js';
 
 /**
  * Physical driving parameters per vehicle category (world units / seconds).
@@ -103,16 +104,14 @@ export const VEHICLE_PHYSICS_PROFILES = Object.freeze({
   },
 });
 
-export const ROAD_SPEED_LIMITS = Object.freeze({
-  highway: 12.0,
-  avenue: 8.2,
-  street: 5.8,
-});
+export const ROAD_SPEED_LIMITS = Object.freeze(
+  Object.fromEntries(Object.entries(ROAD_PRESETS).map(([id, p]) => [id, p.speedLimit]))
+);
 
 export function getVehicleProperties(categoryId) {
   return VEHICLE_PHYSICS_PROFILES[categoryId] || VEHICLE_PHYSICS_PROFILES.car;
 }
 
 export function getRoadSpeedLimit(roadType) {
-  return ROAD_SPEED_LIMITS[roadType] ?? ROAD_SPEED_LIMITS.street;
+  return ROAD_SPEED_LIMITS[roadType] ?? getRoadPreset(roadType).speedLimit;
 }

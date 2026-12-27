@@ -104,6 +104,12 @@ export class TrafficManager {
       if (routeIntact) {
         v.route = reboundRoute;
         v.segmentIndex = 0;
+        if (freshCur.kind === 'lane') {
+          const maxIdx = Math.max(0, freshCur.laneOffsets.length - 1);
+          v.laneIndex = Math.min(v.laneIndex, maxIdx);
+          v.targetLaneIndex = Math.min(v.targetLaneIndex, maxIdx);
+          v.lateralOffset = freshCur.laneOffsets[v.laneIndex] ?? 0;
+        }
         if (freshCur.kind === 'connector') {
           this.junctionController.reserve(freshCur.junctionId, freshCur, v.id);
         }

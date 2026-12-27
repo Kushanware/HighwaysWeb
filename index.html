@@ -35,17 +35,15 @@
       <span>Mouse drag: Orbit · Scroll: Zoom · Right-drag: Pan</span>
     </aside>
 
+    <aside id="roadInspector" class="inspector pill" hidden></aside>
+
     <nav class="toolbar pill">
       <button class="tool active" data-tool="select" title="Select">↖</button>
       <button class="tool" data-tool="road" title="Draw road">／</button>
       <button class="tool" data-tool="curve" title="Draw curved road">⌒</button>
       <button class="tool" data-tool="delete" title="Delete road">⌫</button>
       <label class="roadtype">Road
-        <select id="roadType">
-          <option value="highway">Highway · 2 lanes each way</option>
-          <option value="avenue">Avenue · 1 lane each way</option>
-          <option value="street">Street · 1 lane each way</option>
-        </select>
+        <select id="roadType"></select>
       </label>
       <button id="finish">Finish road</button>
     </nav>

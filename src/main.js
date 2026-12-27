@@ -15,12 +15,15 @@ import { DEFAULT_QUALITY, getGraphicsPreset } from './config/graphics.js';
 import { SimulationClock } from './core/clock.js';
 import { CommandHistory, createSnapshotCommand } from './core/commands.js';
 import { deserializeMap, serializeMap } from './maps/schema.js';
+import { listRoadPresets } from './road/catalogue.js';
 import { MIN_POINT_SPACING, PREVIEW_Y, getRoadSpec } from './road/constants.js';
-import { buildRoadCurve, validateRoadCurve } from './road/geometry.js';
-import { getZoomAwareSnapTolerance, snapPointToRoad } from './road/intersections.js';
+import { canJoinRoads, createParallelRoadPoints, joinRoads, splitRoadAtDistance } from './road/editingTools.js';
+import { buildRoadCurve, calculateRoadEdges, validateRoadCurve } from './road/geometry.js';
+import { getZoomAwareSnapTolerance, snapAngleGuide, snapPointToRoad } from './road/intersections.js';
 import { RoadNetwork } from './road/network.js';
 import { validateNetwork } from './road/validator.js';
 import { TrafficManager } from './traffic/TrafficManager.js';
+import { RoadInspector } from './ui/RoadInspector.js';
 
 const MAP_STORAGE_KEY = 'highwaysWeb.savedMap.v1';
 
@@ -215,6 +218,21 @@ const commandHistory = new CommandHistory({ maxDepth: 40 });
 const previewGroup = new THREE.Group();
 scene.add(previewGroup);
 
+const selectionGroup = new THREE.Group();
+scene.add(selectionGroup);
+const selectionLineMat = new THREE.LineBasicMaterial({ color: 0x00d1ff, depthTest: false });
+selectionGroup.renderOrder = 8;
+
+// Populate the bottom toolbar preset dropdown dynamically from the road catalogue.
+const roadTypeSelect = document.querySelector('#roadType');
+for (const preset of listRoadPresets()) {
+  const opt = document.createElement('option');
+  opt.value = preset.id;
+  opt.textContent = `${preset.label} · ${preset.defaultForwardLanes}+${preset.defaultReverseLanes}`;
+  if (preset.id === 'highway') opt.selected = true;
+  roadTypeSelect.appendChild(opt);
+}
+
 const previewLineMat = new THREE.LineBasicMaterial({ color: 0x1676e5 });
 const previewInvalidLineMat = new THREE.LineBasicMaterial({ color: 0xe53935 });
 const previewDotGeom = new THREE.SphereGeometry(0.24, 10, 8);
@@ -281,11 +299,220 @@ function captureNetworkSnapshot() {
   return serializeMap(network, { name: 'Working Map', seed: trafficManager.rng.initialSeed });
 }
 
+function findJoinCandidate(road) {
+  if (!road) return null;
+  for (const other of network.getRoadList()) {
+    if (other.id === road.id) continue;
+    if (canJoinRoads(road, other).compatible) return other;
+  }
+  return null;
+}
+
+function clearSelectionHighlight() {
+  while (selectionGroup.children.length) {
+    const child = selectionGroup.children.pop();
+    if (child.geometry) child.geometry.dispose();
+  }
+}
+
+function updateSelectionHighlight() {
+  clearSelectionHighlight();
+  const road = selectedRoadId ? network.getRoad(selectedRoadId) : null;
+  if (!road || !road.samples || road.samples.length < 2) return;
+  const width = road.crossSection?.totalWidth ?? getRoadSpec(road.type).width;
+  const { left, right } = calculateRoadEdges(road.samples, width + 0.35);
+  const y = PREVIEW_Y - 0.04;
+  for (const edge of [left, right]) {
+    const pts = edge.map((p) => new THREE.Vector3(p.x, y, p.z));
+    selectionGroup.add(new THREE.Line(new THREE.BufferGeometry().setFromPoints(pts), selectionLineMat));
+  }
+}
+
+function syncInspector() {
+  const road = selectedRoadId ? network.getRoad(selectedRoadId) : null;
+  if (!road) {
+    selectedRoadId = null;
+    roadInspector.hide();
+    clearSelectionHighlight();
+    return;
+  }
+  const canJoin = Boolean(findJoinCandidate(road));
+  roadInspector.update(road, { canJoin });
+  updateSelectionHighlight();
+}
+
+const roadInspector = new RoadInspector(document.querySelector('#roadInspector'), {
+  onClose: () => {
+    selectedRoadId = null;
+    syncInspector();
+  },
+  onChangeProperties: (roadId, patch) => {
+    const cmd = createSnapshotCommand(
+      `edit:${roadId}`,
+      captureNetworkSnapshot,
+      applyNetworkSnapshot,
+      () => network.updateRoadProperties(roadId, patch)
+    );
+    if (commandHistory.execute(cmd)) {
+      updateBudget();
+      syncHistory();
+      syncEnvironmentToNetwork();
+      syncInspector();
+      const updated = network.getRoad(roadId);
+      if (updated) {
+        setStatus(
+          formatNetworkSummary(
+            `Updated ${updated.id} → ${getRoadSpec(updated.type).label} (${updated.forwardLanes}+${updated.reverseLanes})`
+          )
+        );
+      }
+    }
+  },
+  onFlip: (roadId) => {
+    const cmd = createSnapshotCommand(
+      `flip:${roadId}`,
+      captureNetworkSnapshot,
+      applyNetworkSnapshot,
+      () => network.flipRoadDirection(roadId)
+    );
+    if (commandHistory.execute(cmd)) {
+      syncHistory();
+      syncEnvironmentToNetwork();
+      syncInspector();
+      setStatus(`Flipped direction of ${roadId}.`);
+    }
+  },
+  onSplit: (roadId) => {
+    const road = network.getRoad(roadId);
+    if (!road) return;
+    const split = splitRoadAtDistance(road, road.length * 0.5);
+    if (!split) {
+      setStatus('Road is too short to split.');
+      return;
+    }
+    let firstId = null;
+    const cmd = createSnapshotCommand(
+      `split:${roadId}`,
+      captureNetworkSnapshot,
+      applyNetworkSnapshot,
+      () => {
+        const overrides = {
+          forwardLanes: road.forwardLanes,
+          reverseLanes: road.reverseLanes,
+          laneWidth: road.laneWidth,
+        };
+        const rType = road.type;
+        const rMode = road.curveMode;
+        network.removeRoad(roadId);
+        const r1 = network.addRoad(split.firstPoints, rType, rMode, null, overrides);
+        const r2 = network.addRoad(split.secondPoints, rType, rMode, null, overrides);
+        firstId = r1?.id || r2?.id || null;
+        return Boolean(r1 && r2);
+      }
+    );
+    if (commandHistory.execute(cmd)) {
+      selectedRoadId = firstId;
+      updateBudget();
+      syncHistory();
+      syncEnvironmentToNetwork();
+      syncInspector();
+      setStatus(`Split ${roadId} into two connected segments.`);
+    }
+  },
+  onJoin: (roadId) => {
+    const road = network.getRoad(roadId);
+    const other = findJoinCandidate(road);
+    if (!road || !other) {
+      setStatus('No compatible adjacent road to join.');
+      return;
+    }
+    const merged = joinRoads(road, other);
+    if (!merged) {
+      setStatus('Could not join selected roads.');
+      return;
+    }
+    let joinedId = null;
+    const cmd = createSnapshotCommand(
+      `join:${roadId}+${other.id}`,
+      captureNetworkSnapshot,
+      applyNetworkSnapshot,
+      () => {
+        network.removeRoad(road.id);
+        network.removeRoad(other.id);
+        const created = network.addRoad(merged.points, merged.type, merged.curveMode, null, {
+          forwardLanes: merged.forwardLanes,
+          reverseLanes: merged.reverseLanes,
+          laneWidth: merged.laneWidth,
+        });
+        joinedId = created?.id || null;
+        return Boolean(created);
+      }
+    );
+    if (commandHistory.execute(cmd)) {
+      selectedRoadId = joinedId;
+      updateBudget();
+      syncHistory();
+      syncEnvironmentToNetwork();
+      syncInspector();
+      setStatus(`Joined roads into ${joinedId}.`);
+    }
+  },
+  onParallel: (roadId) => {
+    const road = network.getRoad(roadId);
+    if (!road) return;
+    const offset = (road.crossSection?.totalWidth ?? 4.0) + 3.2;
+    const parallel = createParallelRoadPoints(road, offset);
+    if (!parallel.valid) {
+      setStatus(`Parallel road rejected: ${parallel.reason}`);
+      return;
+    }
+    let parallelId = null;
+    const cmd = createSnapshotCommand(
+      `parallel:${roadId}`,
+      captureNetworkSnapshot,
+      applyNetworkSnapshot,
+      () => {
+        const created = network.addRoad(parallel.points, road.type, road.curveMode, null, {
+          forwardLanes: road.forwardLanes,
+          reverseLanes: road.reverseLanes,
+          laneWidth: road.laneWidth,
+        });
+        parallelId = created?.id || null;
+        return Boolean(created);
+      }
+    );
+    if (commandHistory.execute(cmd)) {
+      selectedRoadId = parallelId;
+      updateBudget();
+      syncHistory();
+      syncEnvironmentToNetwork();
+      syncInspector();
+      setStatus(`Created parallel road ${parallelId} (+${offset.toFixed(1)}m).`);
+    }
+  },
+  onDelete: (roadId) => {
+    const cmd = createSnapshotCommand(
+      `delete:${roadId}`,
+      captureNetworkSnapshot,
+      applyNetworkSnapshot,
+      () => network.removeRoad(roadId)
+    );
+    if (commandHistory.execute(cmd)) {
+      if (selectedRoadId === roadId) selectedRoadId = null;
+      updateBudget();
+      syncHistory();
+      syncEnvironmentToNetwork();
+      syncInspector();
+      setStatus(formatNetworkSummary('Road deleted'));
+    }
+  },
+});
+
 function applyNetworkSnapshot(mapData) {
   deserializeMap(mapData, network);
-  selectedRoadId = null;
   updateBudget();
   syncEnvironmentToNetwork();
+  syncInspector();
 }
 
 function clearPreview() {
@@ -333,7 +560,26 @@ function getGroundPoint(e) {
 function getSnappedPoint(rawPoint) {
   const camDist = camera.position.distanceTo(controls.target);
   const tolerance = getZoomAwareSnapTolerance(camDist);
-  return snapPointToRoad(rawPoint, network.getRoadList(), { tolerance });
+  const roadSnap = snapPointToRoad(rawPoint, network.getRoadList(), { tolerance });
+  if (roadSnap.snapped || !points.length) return roadSnap;
+
+  const angleSnap = snapAngleGuide(points[points.length - 1], rawPoint, {
+    stepDeg: 15,
+    toleranceDeg: 4,
+  });
+  if (angleSnap.snapped) {
+    return {
+      snapped: false,
+      angleSnapped: true,
+      angleDeg: angleSnap.angleDeg,
+      point: angleSnap.point,
+      type: null,
+      roadId: null,
+      roadDist: 0,
+      dist: 0,
+    };
+  }
+  return roadSnap;
 }
 
 function drawPreview(cursorPoint = null) {
@@ -509,21 +755,24 @@ renderer.domElement.addEventListener('pointerdown', (e) => {
         updateBudget();
         syncHistory();
         syncEnvironmentToNetwork();
+        syncInspector();
         setStatus(formatNetworkSummary('Road deleted'));
       }
       return;
     }
 
     selectedRoadId = roadId;
+    syncInspector();
     const road = network.getRoad(roadId);
     if (road) {
       const jCount = road.connectedJunctionIds.length;
       setStatus(
-        `${road.type.toUpperCase()} · ${road.points.length} points · ${Math.round(road.length)} m · ${jCount} junction${jCount === 1 ? '' : 's'}`
+        `${road.id} · ${getRoadSpec(road.type).label} (${road.forwardLanes}+${road.reverseLanes}) · ${Math.round(road.length)} m · ${jCount} junction${jCount === 1 ? '' : 's'}`
       );
     }
   } else {
     selectedRoadId = null;
+    syncInspector();
     if (activeTool === 'select') setStatus('No road selected.');
   }
 });
@@ -542,6 +791,9 @@ renderer.domElement.addEventListener('pointermove', (e) => {
   updateSnapIndicator(snap);
   if (points.length) {
     drawPreview(snap.point);
+    if (snap.angleSnapped) {
+      setStatus(`Angle guide: ${snap.angleDeg}°`);
+    }
   }
 });
 
@@ -674,6 +926,7 @@ document.querySelector('#clear').onclick = () => {
     updateBudget();
     syncHistory();
     syncEnvironmentToNetwork();
+    syncInspector();
     setStatus('All roads and junctions cleared.');
   }
 };
@@ -726,6 +979,7 @@ window.__highwaysWeb = {
   getState: () => ({
     roads: network.roads.size,
     junctions: network.junctions.length,
+    presetCount: listRoadPresets().length,
     spent: Math.round(network.spent),
     ticks: simClock.tickCount,
     traffic: trafficManager.getStats(),

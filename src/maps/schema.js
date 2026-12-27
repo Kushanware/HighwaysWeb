@@ -1,24 +1,30 @@
-import { getRoadSpec } from '../road/constants.js';
+import { hasRoadPreset, getRoadPreset } from '../road/catalogue.js';
 
 export const MAP_SCHEMA_VERSION = 1;
-const VALID_ROAD_TYPES = new Set(['highway', 'avenue', 'street']);
 const VALID_CURVE_MODES = new Set(['road', 'curve']);
 
 /**
  * Serialize logical road network state into a clean, versioned JSON object
  * containing NO Three.js meshes, Vector3 instances, or transient render data.
+ * Compatible with v1 saves while preserving optional Phase 2 lane overrides.
  */
 export function serializeMap(roadNetwork, metadata = {}) {
-  const roads = roadNetwork.getRoadList().map((road) => ({
-    id: road.id,
-    type: road.type,
-    curveMode: road.curveMode === 'road' ? 'road' : 'curve',
-    elevationLevel: road.elevationLevel ?? 0,
-    points: road.points.map((p) => ({
-      x: Number(p.x.toFixed(4)),
-      z: Number(p.z.toFixed(4)),
-    })),
-  }));
+  const roads = roadNetwork.getRoadList().map((road) => {
+    const preset = getRoadPreset(road.type);
+    return {
+      id: road.id,
+      type: road.type,
+      curveMode: road.curveMode === 'road' ? 'road' : 'curve',
+      elevationLevel: road.elevationLevel ?? 0,
+      forwardLanes: road.forwardLanes ?? preset.defaultForwardLanes,
+      reverseLanes: road.reverseLanes ?? preset.defaultReverseLanes,
+      laneWidth: road.laneWidth ?? preset.laneWidth,
+      points: road.points.map((p) => ({
+        x: Number(p.x.toFixed(4)),
+        z: Number(p.z.toFixed(4)),
+      })),
+    };
+  });
 
   return {
     schemaVersion: MAP_SCHEMA_VERSION,
@@ -31,14 +37,13 @@ export function serializeMap(roadNetwork, metadata = {}) {
       seed: Number.isFinite(metadata.seed) ? metadata.seed >>> 0 : 1337,
     },
     roads,
-    // Reserved optional slots for M3 signal/priority/lane overrides without breaking v1.
     junctionOverrides: metadata.junctionOverrides || {},
   };
 }
 
 /**
  * Validate a parsed map payload strictly before applying it to RoadNetwork.
- * Returns `{ valid, errors, normalized }`.
+ * Missing optional lane fields from legacy v1 saves fall back cleanly to preset defaults.
  */
 export function validateMapData(raw) {
   const errors = [];
@@ -76,11 +81,11 @@ export function validateMapData(raw) {
     }
     seenIds.add(r.id);
 
-    const type = VALID_ROAD_TYPES.has(r.type) ? r.type : null;
-    if (!type || !getRoadSpec(type)) {
+    if (!hasRoadPreset(r.type)) {
       errors.push(`Road ${r.id} has invalid type: ${r.type}`);
       continue;
     }
+    const preset = getRoadPreset(r.type);
 
     const curveMode = VALID_CURVE_MODES.has(r.curveMode) ? r.curveMode : 'curve';
     if (!Array.isArray(r.points) || r.points.length < 2) {
@@ -101,11 +106,21 @@ export function validateMapData(raw) {
     }
     if (!pointsValid) continue;
 
+    const fwd = Number.isInteger(r.forwardLanes) ? r.forwardLanes : preset.defaultForwardLanes;
+    const rev = Number.isInteger(r.reverseLanes) ? r.reverseLanes : preset.defaultReverseLanes;
+    if (fwd < 0 || rev < 0 || fwd + rev < 1) {
+      errors.push(`Road ${r.id} has invalid lane counts: ${fwd}+${rev}`);
+      continue;
+    }
+
     normalizedRoads.push({
       id: r.id,
-      type,
+      type: r.type,
       curveMode,
       elevationLevel: Number.isInteger(r.elevationLevel) ? r.elevationLevel : 0,
+      forwardLanes: fwd,
+      reverseLanes: rev,
+      laneWidth: Number.isFinite(r.laneWidth) && r.laneWidth > 0 ? r.laneWidth : preset.laneWidth,
       points: cleanPoints,
     });
   }
@@ -136,10 +151,6 @@ export function validateMapData(raw) {
   };
 }
 
-/**
- * Deserialize and restore a validated map payload into a RoadNetwork.
- * Throws only if caller omits validation; returns `{ ok, errors, data }`.
- */
 export function deserializeMap(rawOrJson, roadNetwork) {
   let parsed = rawOrJson;
   if (typeof rawOrJson === 'string') {

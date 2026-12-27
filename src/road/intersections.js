@@ -162,6 +162,49 @@ export function snapPointToRoad(point, roads, options = {}) {
   return best;
 }
 
+function resolveSpec(road) {
+  if (road.spec) return road.spec;
+  const hasOverrides =
+    road.forwardLanes !== undefined ||
+    road.reverseLanes !== undefined ||
+    road.laneWidth !== undefined;
+  return getRoadSpec(road.type, hasOverrides ? road : null);
+}
+
+/**
+ * Snap a candidate segment endpoint to clean architectural angles (e.g. 15°/45°/90°)
+ * relative to the previous control point when no road snap is active.
+ */
+export function snapAngleGuide(prevPoint, cursorPoint, options = {}) {
+  const stepDeg = options.stepDeg ?? 15;
+  const toleranceDeg = options.toleranceDeg ?? 4;
+  if (!prevPoint || !cursorPoint) {
+    return { snapped: false, point: cursorPoint ? { x: cursorPoint.x, z: cursorPoint.z } : { x: 0, z: 0 }, angleDeg: null };
+  }
+  const dx = cursorPoint.x - prevPoint.x;
+  const dz = cursorPoint.z - prevPoint.z;
+  const dist = Math.hypot(dx, dz);
+  if (dist < 0.75) {
+    return { snapped: false, point: { x: cursorPoint.x, z: cursorPoint.z }, angleDeg: null };
+  }
+  const rawDeg = (Math.atan2(dz, dx) * 180) / Math.PI;
+  const snappedDeg = Math.round(rawDeg / stepDeg) * stepDeg;
+  const diff = Math.abs(rawDeg - snappedDeg);
+  if (diff <= toleranceDeg) {
+    const rad = (snappedDeg * Math.PI) / 180;
+    const normalizedDeg = ((snappedDeg % 360) + 360) % 360;
+    return {
+      snapped: true,
+      point: {
+        x: prevPoint.x + Math.cos(rad) * dist,
+        z: prevPoint.z + Math.sin(rad) * dist,
+      },
+      angleDeg: normalizedDeg,
+    };
+  }
+  return { snapped: false, point: { x: cursorPoint.x, z: cursorPoint.z }, angleDeg: null };
+}
+
 /**
  * Compute an axis-aligned XZ bounding box for fast broad-phase intersection filtering.
  */
@@ -188,16 +231,16 @@ function boundsOverlap(a, b) {
  */
 function collectRawHits(roads) {
   const rawHits = [];
-  const bounds = roads.map((r) => getRoadBounds(r, getRoadSpec(r.type).width));
+  const bounds = roads.map((r) => getRoadBounds(r, resolveSpec(r).width));
 
   // Pairwise road intersections & endpoint-to-road contacts.
   for (let i = 0; i < roads.length; i++) {
     const roadA = roads[i];
-    const specA = getRoadSpec(roadA.type);
+    const specA = resolveSpec(roadA);
 
     for (let j = i + 1; j < roads.length; j++) {
       const roadB = roads[j];
-      const specB = getRoadSpec(roadB.type);
+      const specB = resolveSpec(roadB);
       if (!boundsOverlap(bounds[i], bounds[j])) continue;
 
       const pairHits = [];
@@ -366,7 +409,7 @@ function buildJunctionArms(cluster, roadMap) {
   for (const [roadId, dists] of roadHits.entries()) {
     const road = roadMap.get(roadId);
     if (!road) continue;
-    const spec = getRoadSpec(road.type);
+    const spec = resolveSpec(road);
     const dedupRadius = Math.max(spec.width * 1.0, 2.2);
 
     dists.sort((a, b) => a - b);
