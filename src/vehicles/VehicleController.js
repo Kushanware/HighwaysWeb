@@ -6,8 +6,8 @@ import { integrateVehicleDynamics } from '../physics/VehicleDynamics.js';
 
 /**
  * Runtime controller for a single simulated vehicle agent.
- * Coordinates route progression, IDM car-following, junction yielding/signals,
- * smooth steering, lane changes, and 3D mesh synchronization.
+ * Coordinates lane-specific junction transitions, IDM car-following, movement
+ * conflict reservations, smooth steering, safe lane changes, and 3D pose sync.
  */
 export class VehicleController {
   constructor({ id, category, props, mesh, route, laneIndex = 0, startS = 0, initialSpeed = 0 }) {
@@ -16,7 +16,7 @@ export class VehicleController {
     this.props = props;
     this.mesh = mesh;
 
-    this.route = route; // Array of directed lane & connector segments
+    this.route = route;
     this.segmentIndex = 0;
     this.s = startS;
 
@@ -73,9 +73,6 @@ export class VehicleController {
     }
   }
 
-  /**
-   * Advance vehicle physics and route position by `dt` seconds.
-   */
   update(dt, context) {
     if (this.finished) return;
     const seg = this.getCurrentSegment();
@@ -84,18 +81,30 @@ export class VehicleController {
       return;
     }
 
-    const { allVehicles, collisionSystem, junctionController } = context;
+    const { allVehicles, collisionSystem, junctionController, spatialIndex, laneManager } = context;
 
     if (this.laneChangeCooldown > 0) {
       this.laneChangeCooldown = Math.max(0, this.laneChangeCooldown - dt);
     }
 
-    // 1. Safe lane change evaluation on multi-lane segments (e.g. highway).
+    const nextSeg = this.getNextSegment();
+    const remaining = Math.max(0, seg.length - this.s);
+
+    // 1. Safe, route-aware lane changes (strictly forbidden inside junctions).
     if (seg.kind === 'lane') {
-      const nextLane = evaluateLaneChange(this, seg, allVehicles);
+      const nextLane = evaluateLaneChange(this, seg, allVehicles, { spatialIndex, laneManager });
       if (nextLane !== null) {
         this.targetLaneIndex = nextLane;
         this.laneChangeCooldown = this.props.laneChangeCooldown;
+        // Re-bind the upcoming junction connector to match the new lane if available.
+        if (nextSeg && nextSeg.kind === 'connector' && laneManager) {
+          const alt = laneManager
+            .getOutgoingConnectors(seg.id, nextLane)
+            .find((c) => c.toLaneId === nextSeg.toLaneId);
+          if (alt) {
+            this.route[this.segmentIndex + 1] = alt;
+          }
+        }
       }
       const targetOffset = seg.laneOffsets[Math.min(this.targetLaneIndex, seg.laneOffsets.length - 1)];
       this.lateralOffset = stepLateralOffset(
@@ -109,23 +118,20 @@ export class VehicleController {
       }
     }
 
-    // 2. Desired speed respects both vehicle capability and road/turn speed limits.
+    // 2. Desired speed respects vehicle category, road limit, and upcoming turns.
+    const activeNext = this.getNextSegment();
     const isTurning = seg.kind === 'connector';
     let desiredSpeed = Math.min(this.props.maxSpeed, seg.speedLimit);
     if (isTurning) {
       desiredSpeed = Math.min(desiredSpeed, this.props.maxSpeed * this.props.turnSpeedFactor);
     }
-
-    // Slow gently approaching a turn connector on the next segment.
-    const nextSeg = this.getNextSegment();
-    const remaining = Math.max(0, seg.length - this.s);
-    if (!isTurning && nextSeg && nextSeg.kind === 'connector' && remaining < 7.5) {
-      const turnCap = Math.min(nextSeg.speedLimit, this.props.maxSpeed * this.props.turnSpeedFactor + 1.2);
+    if (!isTurning && activeNext && activeNext.kind === 'connector' && remaining < 7.5) {
+      const turnCap = Math.min(activeNext.speedLimit, this.props.maxSpeed * this.props.turnSpeedFactor + 1.2);
       const blend = Math.max(0, Math.min(1, remaining / 7.5));
       desiredSpeed = Math.min(desiredSpeed, turnCap + (desiredSpeed - turnCap) * blend);
     }
 
-    // 3. Evaluate IDM longitudinal acceleration against leader vehicle, junction conflict, & stop line.
+    // 3. IDM longitudinal car-following against leader, next segment, & junction conflict.
     let bestAccel = computeIDMAcceleration({
       speed: this.speed,
       desiredSpeed,
@@ -136,7 +142,7 @@ export class VehicleController {
       timeHeadway: this.props.timeHeadway,
     });
 
-    const sameLeader = collisionSystem.findLeaderOnSegment(this, allVehicles);
+    const sameLeader = collisionSystem.findLeaderOnSegment(this, allVehicles, spatialIndex);
     if (sameLeader) {
       const a = computeIDMAcceleration({
         speed: this.speed,
@@ -152,7 +158,7 @@ export class VehicleController {
       if (a < bestAccel) bestAccel = a;
     }
 
-    const nextLeader = collisionSystem.findLeaderOnNextSegment(this, allVehicles);
+    const nextLeader = collisionSystem.findLeaderOnNextSegment(this, allVehicles, spatialIndex);
     if (nextLeader) {
       const a = computeIDMAcceleration({
         speed: this.speed,
@@ -168,7 +174,7 @@ export class VehicleController {
       if (a < bestAccel) bestAccel = a;
     }
 
-    const junctionConflict = collisionSystem.findJunctionConflictAhead(this, allVehicles);
+    const junctionConflict = collisionSystem.findJunctionConflictAhead(this, allVehicles, spatialIndex);
     if (junctionConflict) {
       const a = computeIDMAcceleration({
         speed: this.speed,
@@ -184,20 +190,24 @@ export class VehicleController {
       if (a < bestAccel) bestAccel = a;
     }
 
-    // 4. Junction controller right-of-way / traffic signal stop-line check.
+    // 4. Signal & conflict-reservation gate before entering a junction connector.
     let blockedBySignal = false;
-    if (seg.kind === 'lane' && nextSeg && nextSeg.kind === 'connector' && junctionController && remaining > 0.6) {
+    if (seg.kind === 'lane' && activeNext && activeNext.kind === 'connector' && junctionController && remaining > 0.6) {
       const canEnter = junctionController.canEnterJunction(
-        nextSeg.junctionId,
-        nextSeg.inArmKey,
+        activeNext.junctionId,
+        activeNext.inArmKey,
         this,
-        remaining
+        remaining,
+        activeNext
       );
       if (!canEnter) {
         const stopGap = Math.max(0.05, remaining - this.props.length * 0.55 - 0.65);
         const barrierAccel = computeBarrierAcceleration(this.speed, desiredSpeed, this.props, stopGap);
         if (barrierAccel < bestAccel) bestAccel = barrierAccel;
         blockedBySignal = true;
+      } else if (remaining <= 2.6) {
+        // Reserve movement shortly before entering so crossing vehicles yield safely.
+        junctionController.reserve(activeNext.junctionId, activeNext, this.id);
       }
     }
 
@@ -206,7 +216,6 @@ export class VehicleController {
     this.s += step;
     this.distanceTraveled += step;
 
-    // Track state for telemetry.
     if (this.speed < 0.15) {
       this.state = blockedBySignal ? 'waiting' : 'stopped';
       this.waitTime += dt;
@@ -218,13 +227,13 @@ export class VehicleController {
       this.waitTime = 0;
     }
 
-    // 6. Advance smoothly onto subsequent segments (lane -> connector -> lane).
+    // 6. Transition cleanly onto subsequent lane / connector segments.
     while (this.s >= this.getCurrentSegment().length) {
       const cur = this.getCurrentSegment();
       const overflow = this.s - cur.length;
 
       if (cur.kind === 'connector' && junctionController) {
-        junctionController.notifyExit(cur.junctionId, this.id);
+        junctionController.release(cur.junctionId, this.id);
       }
 
       if (this.segmentIndex + 1 >= this.route.length) {
@@ -237,16 +246,23 @@ export class VehicleController {
 
       const entered = this.getCurrentSegment();
       if (entered.kind === 'connector' && junctionController) {
-        junctionController.notifyEnter(entered.junctionId, this.id);
+        junctionController.notifyEnter(entered.junctionId, this.id, entered);
+        // Preserve exact lane offset on entry.
+        this.laneIndex = entered.fromLaneIndex ?? this.laneIndex;
+        this.targetLaneIndex = this.laneIndex;
       } else if (entered.kind === 'lane') {
+        // Snap seamlessly to exact receiving lane index from the connector (zero jump!).
+        const mappedIdx = cur.kind === 'connector' && cur.toLaneIndex !== undefined
+          ? cur.toLaneIndex
+          : this.laneIndex;
         const maxIdx = entered.laneOffsets.length - 1;
-        this.laneIndex = Math.min(this.laneIndex, maxIdx);
+        this.laneIndex = Math.max(0, Math.min(mappedIdx, maxIdx));
         this.targetLaneIndex = this.laneIndex;
         this.lateralOffset = entered.laneOffsets[this.laneIndex];
       }
     }
 
-    // 7. Compute smooth lookahead steering heading and update 3D mesh transform.
+    // 7. Smooth lookahead steering and 3D transform sync.
     const activeSeg = this.getCurrentSegment();
     const pose = this._evaluatePoseAt(activeSeg, this.s, this.lateralOffset);
     if (!pose) return;

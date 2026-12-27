@@ -1,6 +1,9 @@
 import { evaluateSampleAtDistance } from '../road/geometry.js';
 import { getRoadSpec } from '../road/constants.js';
+import { segmentIntersectXZ } from '../road/intersections.js';
 import { getRoadSpeedLimit } from '../physics/VehicleProperties.js';
+
+const MIN_CONFLICT_CLEARANCE = 1.35;
 
 function quadBezier(p0, cp, p2, t) {
   const mt = 1 - t;
@@ -10,9 +13,80 @@ function quadBezier(p0, cp, p2, t) {
   };
 }
 
-function makeConnectorSegment({ id, junctionId, inArmKey, outArmKey, fromLaneId, toLaneId, p0, p2, d0, d2, speedLimit }) {
-  // Choose a natural Bezier control point at the intersection of entry/exit tangents
-  // (falling back to the chord midpoint for straight-through crossings).
+/**
+ * Classify turn direction between incoming arm heading (into junction) and
+ * outgoing arm heading (leaving junction) in XZ coordinates.
+ * Right-hand rule in XZ: cross(dIn, dOut) = dIn.x*dOut.z - dIn.z*dOut.x.
+ * Positive cross means turning toward the driver's right (+Z from +X).
+ */
+export function classifyTurnDirection(inDir, outDir) {
+  const dot = inDir.x * outDir.x + inDir.z * outDir.z;
+  const cross = inDir.x * outDir.z - inDir.z * outDir.x;
+  if (dot > 0.55) return 'straight';
+  if (dot < -0.75) return 'u-turn';
+  return cross >= 0 ? 'right' : 'left';
+}
+
+/**
+ * Determine legal, realistic lane-to-lane index pairs between an incoming lane
+ * and an outgoing lane for a given turn type.
+ * Returns array of `[fromLaneIndex, toLaneIndex]` pairs.
+ */
+export function computeLaneMovementPairs(inCount, outCount, turnType) {
+  if (turnType === 'u-turn') return [];
+  if (inCount === 1 && outCount === 1) return [[0, 0]];
+
+  if (inCount === 2 && outCount === 2) {
+    if (turnType === 'straight') return [[0, 0], [1, 1]];
+    if (turnType === 'right') return [[1, 1]];
+    if (turnType === 'left') return [[0, 0]];
+    return [[0, 0], [1, 1]];
+  }
+
+  if (inCount === 2 && outCount === 1) {
+    if (turnType === 'right') return [[1, 0]];
+    if (turnType === 'left') return [[0, 0]];
+    return [[0, 0], [1, 0]];
+  }
+
+  if (inCount === 1 && outCount === 2) {
+    if (turnType === 'right') return [[0, 1]];
+    if (turnType === 'left') return [[0, 0]];
+    return [[0, 0], [0, 1]];
+  }
+
+  // General N->M fallback: map monotonically without crossing lanes unnecessarily.
+  const pairs = [];
+  const count = Math.max(inCount, outCount);
+  for (let i = 0; i < count; i++) {
+    const fi = Math.min(inCount - 1, Math.floor((i * inCount) / count));
+    const ti = Math.min(outCount - 1, Math.floor((i * outCount) / count));
+    if (!pairs.some((p) => p[0] === fi && p[1] === ti)) {
+      pairs.push([fi, ti]);
+    }
+  }
+  return pairs;
+}
+
+function makeConnectorSegment({
+  id,
+  junctionId,
+  inArmKey,
+  outArmKey,
+  fromLaneId,
+  toLaneId,
+  fromLaneIndex,
+  toLaneIndex,
+  fromOffset,
+  toOffset,
+  turnType,
+  p0,
+  p2,
+  d0,
+  d2,
+  speedLimit,
+}) {
+  // Natural Bezier control point at entry/exit tangent intersection (chord mid for straight).
   const cross = d0.x * d2.z - d0.z * d2.x;
   let cp;
   if (Math.abs(cross) > 0.12) {
@@ -47,9 +121,15 @@ function makeConnectorSegment({ id, junctionId, inArmKey, outArmKey, fromLaneId,
     outArmKey,
     fromLaneId,
     toLaneId,
+    fromLaneIndex,
+    toLaneIndex,
+    fromOffset,
+    toOffset,
+    turnType,
     length,
     speedLimit,
     points: pts,
+    conflicts: [], // populated after all connectors for a junction are generated
     evaluate(s) {
       const clamped = Math.max(0, Math.min(length, s));
       let idx = 0;
@@ -72,16 +152,56 @@ function makeConnectorSegment({ id, junctionId, inArmKey, outArmKey, fromLaneId,
 }
 
 /**
- * Builds directed lane segments and smooth Bezier junction connectors from the
- * RoadNetwork topology so vehicles travel cleanly across connected roads.
+ * Determine whether two connector paths inside the same junction conflict
+ * (merge into the same outgoing lane, cross each other, or pass dangerously close).
+ */
+function connectorsConflict(a, b) {
+  if (a.id === b.id) return false;
+  // Same exact entry lane + index follow sequentially (handled by car-following, not conflict lock).
+  if (a.fromLaneId === b.fromLaneId && a.fromLaneIndex === b.fromLaneIndex) return false;
+
+  // Merging into the exact same receiving lane & index always conflicts.
+  if (a.toLaneId === b.toLaneId && a.toLaneIndex === b.toLaneIndex) return true;
+
+  // Segment crossing test.
+  for (let i = 0; i < a.points.length - 1; i++) {
+    const a1 = a.points[i];
+    const a2 = a.points[i + 1];
+    for (let j = 0; j < b.points.length - 1; j++) {
+      const b1 = b.points[j];
+      const b2 = b.points[j + 1];
+      if (segmentIntersectXZ(a1, a2, b1, b2)) return true;
+    }
+  }
+
+  // Minimum clearance test across sampled interior points.
+  const minSq = MIN_CONFLICT_CLEARANCE * MIN_CONFLICT_CLEARANCE;
+  for (let i = 1; i < a.points.length - 1; i += 2) {
+    const ap = a.points[i];
+    for (let j = 1; j < b.points.length - 1; j += 2) {
+      const bp = b.points[j];
+      const dx = ap.x - bp.x;
+      const dz = ap.z - bp.z;
+      if (dx * dx + dz * dz < minSq) return true;
+    }
+  }
+
+  return false;
+}
+
+/**
+ * Builds directed lane segments and lane-specific Bezier junction connectors
+ * with precomputed movement conflict lists for safe, editable junction routing.
  */
 export class LaneManager {
   constructor() {
-    this.laneSegments = []; // directed road-span segments
-    this.connectors = []; // junction turning connectors
-    this.segmentMap = new Map(); // id -> segment
+    this.laneSegments = [];
+    this.connectors = [];
+    this.segmentMap = new Map();
     this.outgoingByLane = new Map(); // laneId -> connector[]
-    this.entryLanes = []; // lanes starting at open endpoints (good spawn points)
+    this.outgoingByLaneIndex = new Map(); // `${laneId}#${laneIndex}` -> connector[]
+    this.connectorsByJunction = new Map(); // junctionId -> connector[]
+    this.entryLanes = [];
   }
 
   build(roads, junctions) {
@@ -89,10 +209,11 @@ export class LaneManager {
     this.connectors = [];
     this.segmentMap.clear();
     this.outgoingByLane.clear();
+    this.outgoingByLaneIndex.clear();
+    this.connectorsByJunction.clear();
     this.entryLanes = [];
 
-    // Index junction arms touching each road span mouth so lanes know their end nodes.
-    const armLookup = new Map(); // roadId -> arm[]
+    const armLookup = new Map();
     for (const j of junctions) {
       for (const arm of j.arms) {
         if (!armLookup.has(arm.roadId)) armLookup.set(arm.roadId, []);
@@ -125,7 +246,6 @@ export class LaneManager {
 
         for (const dir of [+1, -1]) {
           const id = `${road.id}:s${si}:${dir > 0 ? 'fwd' : 'rev'}`;
-          // Forward lane enters at span.start (from arm pointing +1) and exits at span.end (into arm pointing -1).
           const startInfo =
             dir > 0
               ? findJunctionAt(road.id, span.start, +1)
@@ -159,7 +279,6 @@ export class LaneManager {
               if (!sample) return null;
               const tx = sample.tx * dir;
               const tz = sample.tz * dir;
-              // Right-hand side normal for heading (tx, tz) is (-tz, tx).
               const rx = -tz;
               const rz = tx;
               return {
@@ -174,6 +293,9 @@ export class LaneManager {
           this.laneSegments.push(lane);
           this.segmentMap.set(id, lane);
           this.outgoingByLane.set(id, []);
+          for (let li = 0; li < lane.laneOffsets.length; li++) {
+            this.outgoingByLaneIndex.set(`${id}#${li}`, []);
+          }
           if (!lane.startJunctionId) {
             this.entryLanes.push(lane);
           }
@@ -181,46 +303,86 @@ export class LaneManager {
       }
     }
 
-    // 2. Build smooth quadratic Bezier connectors across every junction.
+    // 2. Build lane-specific Bezier connectors across every junction.
     for (const j of junctions) {
       if (!j.arms || j.arms.length < 2) continue;
+      const jConns = [];
+
       for (const inArm of j.arms) {
         const incomingLanes = this.laneSegments.filter(
           (l) => l.endJunctionId === j.id && l.endArmId === inArm.id
         );
         for (const inLane of incomingLanes) {
           for (const outArm of j.arms) {
-            if (outArm.id === inArm.id) continue; // Skip U-turns across same arm
+            if (outArm.id === inArm.id) continue;
             const outgoingLanes = this.laneSegments.filter(
               (l) => l.startJunctionId === j.id && l.startArmId === outArm.id
             );
             for (const outLane of outgoingLanes) {
-              const p0 = inLane.evaluate(inLane.length, inLane.laneOffsets[0]);
-              const p2 = outLane.evaluate(0, outLane.laneOffsets[0]);
-              if (!p0 || !p2) continue;
+              const pInRef = inLane.evaluate(inLane.length, inLane.laneOffsets[0]);
+              const pOutRef = outLane.evaluate(0, outLane.laneOffsets[0]);
+              if (!pInRef || !pOutRef) continue;
 
-              const connectorId = `conn:${j.id}:${inLane.id}->${outLane.id}`;
-              const speedLimit = Math.min(inLane.speedLimit, outLane.speedLimit);
-              const conn = makeConnectorSegment({
-                id: connectorId,
-                junctionId: j.id,
-                inArmKey: inArm.id,
-                outArmKey: outArm.id,
-                fromLaneId: inLane.id,
-                toLaneId: outLane.id,
-                p0,
-                p2,
-                d0: { x: p0.tx, z: p0.tz },
-                d2: { x: p2.tx, z: p2.tz },
-                speedLimit,
-              });
-              this.connectors.push(conn);
-              this.segmentMap.set(connectorId, conn);
-              this.outgoingByLane.get(inLane.id).push(conn);
+              const turnType = classifyTurnDirection(
+                { x: pInRef.tx, z: pInRef.tz },
+                { x: pOutRef.tx, z: pOutRef.tz }
+              );
+              const pairs = computeLaneMovementPairs(
+                inLane.laneOffsets.length,
+                outLane.laneOffsets.length,
+                turnType
+              );
+
+              for (const [fromIdx, toIdx] of pairs) {
+                const fromOffset = inLane.laneOffsets[fromIdx];
+                const toOffset = outLane.laneOffsets[toIdx];
+                const p0 = inLane.evaluate(inLane.length, fromOffset);
+                const p2 = outLane.evaluate(0, toOffset);
+                if (!p0 || !p2) continue;
+
+                const connectorId = `conn:${j.id}:${inLane.id}[${fromIdx}]->${outLane.id}[${toIdx}]`;
+                const speedLimit = Math.min(inLane.speedLimit, outLane.speedLimit);
+                const conn = makeConnectorSegment({
+                  id: connectorId,
+                  junctionId: j.id,
+                  inArmKey: inArm.id,
+                  outArmKey: outArm.id,
+                  fromLaneId: inLane.id,
+                  toLaneId: outLane.id,
+                  fromLaneIndex: fromIdx,
+                  toLaneIndex: toIdx,
+                  fromOffset,
+                  toOffset,
+                  turnType,
+                  p0,
+                  p2,
+                  d0: { x: p0.tx, z: p0.tz },
+                  d2: { x: p2.tx, z: p2.tz },
+                  speedLimit,
+                });
+
+                this.connectors.push(conn);
+                jConns.push(conn);
+                this.segmentMap.set(connectorId, conn);
+                this.outgoingByLane.get(inLane.id).push(conn);
+                this.outgoingByLaneIndex.get(`${inLane.id}#${fromIdx}`).push(conn);
+              }
             }
           }
         }
       }
+
+      // 3. Precompute conflicting connector pairs within this junction.
+      for (let i = 0; i < jConns.length; i++) {
+        for (let k = i + 1; k < jConns.length; k++) {
+          if (connectorsConflict(jConns[i], jConns[k])) {
+            jConns[i].conflicts.push(jConns[k].id);
+            jConns[k].conflicts.push(jConns[i].id);
+          }
+        }
+      }
+
+      this.connectorsByJunction.set(j.id, jConns);
     }
   }
 
@@ -228,8 +390,15 @@ export class LaneManager {
     return this.segmentMap.get(id) || null;
   }
 
-  getOutgoingConnectors(laneId) {
+  getOutgoingConnectors(laneId, laneIndex = null) {
+    if (laneIndex !== null && laneIndex !== undefined) {
+      return this.outgoingByLaneIndex.get(`${laneId}#${laneIndex}`) || [];
+    }
     return this.outgoingByLane.get(laneId) || [];
+  }
+
+  getJunctionConnectors(junctionId) {
+    return this.connectorsByJunction.get(junctionId) || [];
   }
 
   getTotalLaneLength() {

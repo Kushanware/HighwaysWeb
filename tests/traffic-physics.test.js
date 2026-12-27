@@ -9,7 +9,11 @@ import { integrateVehicleDynamics } from '../src/physics/VehicleDynamics.js';
 import { getRoadSpeedLimit, getVehicleProperties, VEHICLE_PHYSICS_PROFILES } from '../src/physics/VehicleProperties.js';
 import { RoadNetwork } from '../src/road/network.js';
 import { JunctionController } from '../src/traffic/JunctionController.js';
-import { LaneManager } from '../src/traffic/LaneManager.js';
+import {
+  LaneManager,
+  classifyTurnDirection,
+  computeLaneMovementPairs,
+} from '../src/traffic/LaneManager.js';
 import { RoutePlanner } from '../src/traffic/RoutePlanner.js';
 import { TrafficDemand } from '../src/traffic/TrafficDemand.js';
 import { TrafficManager } from '../src/traffic/TrafficManager.js';
@@ -76,26 +80,98 @@ test('SteeringSystem wraps angle deltas, rate-limits yaw, and steps lateral offs
   assert.equal(stepLateralOffset(1.95, 2.02, 2.0, 0.1), 2.02);
 });
 
-test('LaneManager & RoutePlanner build connected lanes and Bezier junction routes', () => {
+test('LaneManager builds lane-specific Bezier connectors matching exact lane offsets and conflicts', () => {
   const net = new RoadNetwork(new THREE.Group());
   net.addRoad([{ x: -25, z: 0 }, { x: 25, z: 0 }], 'highway', 'road');
-  net.addRoad([{ x: 0, z: -25 }, { x: 0, z: 25 }], 'avenue', 'road');
+  net.addRoad([{ x: 0, z: -25 }, { x: 0, z: 25 }], 'highway', 'road');
 
   const lm = new LaneManager();
   lm.build(net.getRoadList(), net.junctions);
   assert.equal(lm.laneSegments.length, 8, '4 arms * 2 directions = 8 lane segments');
-  assert.equal(lm.connectors.length, 12, '4 incoming arms * 3 exits = 12 connectors');
+
+  // Every connector must start & end flush with its specific fromLaneIndex / toLaneIndex offset.
+  for (const conn of lm.connectors) {
+    const inLane = lm.getSegment(conn.fromLaneId);
+    const outLane = lm.getSegment(conn.toLaneId);
+    const expectedStart = inLane.evaluate(inLane.length, inLane.laneOffsets[conn.fromLaneIndex]);
+    const expectedEnd = outLane.evaluate(0, outLane.laneOffsets[conn.toLaneIndex]);
+    const pStart = conn.evaluate(0);
+    const pEnd = conn.evaluate(conn.length);
+    assert.ok(Math.hypot(pStart.x - expectedStart.x, pStart.z - expectedStart.z) < 0.05);
+    assert.ok(Math.hypot(pEnd.x - expectedEnd.x, pEnd.z - expectedEnd.z) < 0.05);
+    assert.equal(conn.fromOffset, inLane.laneOffsets[conn.fromLaneIndex]);
+    assert.equal(conn.toOffset, outLane.laneOffsets[conn.toLaneIndex]);
+  }
+
+  // Confirm lane 1 on highway has its own dedicated connectors (not only lane 0).
+  const hwIn = lm.laneSegments.find((l) => l.roadType === 'highway' && l.endJunctionId);
+  const lane1Conns = lm.getOutgoingConnectors(hwIn.id, 1);
+  assert.ok(lane1Conns.length >= 1, 'highway lane 1 should have dedicated connectors');
+  assert.ok(lane1Conns.every((c) => c.fromLaneIndex === 1));
+
+  // Verify opposite straight connectors exist and crossing straight connectors conflict.
+  const straights = lm.connectors.filter((c) => c.turnType === 'straight' && c.fromLaneIndex === 0);
+  const crossingPair = straights.find((a) =>
+    straights.some((b) => b.id !== a.id && a.conflicts.includes(b.id))
+  );
+  assert.ok(crossingPair, 'crossing straight connectors must register conflicts');
 
   const planner = new RoutePlanner(lm);
   const start = lm.entryLanes[0];
-  const trip = planner.planTrip(start, { maxHops: 2, rng: () => 0.5 });
+  const trip = planner.planTrip(start, 0, { maxHops: 2, rng: () => 0.5 });
   assert.ok(trip.length >= 3, 'trip should traverse lane -> connector -> lane');
   assert.equal(trip[1].kind, 'connector');
 
-  // Verify BFS path finds a route across the junction.
   const goal = lm.laneSegments.find((l) => l.roadId !== start.roadId && l.startJunctionId);
-  const path = planner.findPath(start.id, goal.id);
+  const path = planner.findPath(start.id, goal.id, 0);
   assert.ok(path.length >= 3);
+  net.dispose();
+});
+
+test('classifyTurnDirection and computeLaneMovementPairs produce realistic lane mappings', () => {
+  assert.equal(classifyTurnDirection({ x: 1, z: 0 }, { x: 1, z: 0 }), 'straight');
+  assert.equal(classifyTurnDirection({ x: 1, z: 0 }, { x: 0, z: 1 }), 'right');
+  assert.equal(classifyTurnDirection({ x: 1, z: 0 }, { x: 0, z: -1 }), 'left');
+  assert.equal(classifyTurnDirection({ x: 1, z: 0 }, { x: -1, z: 0 }), 'u-turn');
+
+  assert.deepEqual(computeLaneMovementPairs(2, 2, 'straight'), [[0, 0], [1, 1]]);
+  assert.deepEqual(computeLaneMovementPairs(2, 2, 'right'), [[1, 1]]);
+  assert.deepEqual(computeLaneMovementPairs(2, 2, 'left'), [[0, 0]]);
+  assert.deepEqual(computeLaneMovementPairs(2, 1, 'left'), [[0, 0]]);
+  assert.deepEqual(computeLaneMovementPairs(1, 2, 'right'), [[0, 1]]);
+  assert.deepEqual(computeLaneMovementPairs(2, 2, 'u-turn'), []);
+});
+
+test('JunctionController enforces movement conflict reservations and releases cleanly', () => {
+  const net = new RoadNetwork(new THREE.Group());
+  net.addRoad([{ x: -25, z: 0 }, { x: 25, z: 0 }], 'avenue', 'road');
+  net.addRoad([{ x: 0, z: -25 }, { x: 0, z: 25 }], 'avenue', 'road');
+
+  const lm = new LaneManager();
+  lm.build(net.getRoadList(), net.junctions);
+  const jc = new JunctionController();
+  jc.rebuild(net.junctions);
+
+  const j = net.junctions[0];
+  const connA = lm.getJunctionConnectors(j.id).find((c) => c.conflicts.length > 0);
+  const connB = lm.getSegment(connA.conflicts[0]);
+  assert.ok(connA && connB);
+
+  // Force green check on reservation conflict independent of signal phase.
+  const st = jc.states.get(j.id);
+  st.isSignalized = false;
+
+  assert.equal(jc.reserve(j.id, connA, 101), true);
+  assert.equal(jc.getActiveReservationCount(j.id), 1);
+  assert.equal(jc.canEnterJunction(j.id, connB.inArmKey, { id: 202, speed: 5, waitTime: 0 }, 1.5, connB), false);
+
+  // Vehicle already holding the lock keeps priority to finish clearing.
+  assert.equal(jc.canEnterJunction(j.id, connA.inArmKey, { id: 101, speed: 5, waitTime: 0 }, 0.5, connA), true);
+
+  // Releasing frees the conflicting movement immediately.
+  jc.release(j.id, 101);
+  assert.equal(jc.getActiveReservationCount(j.id), 0);
+  assert.equal(jc.canEnterJunction(j.id, connB.inArmKey, { id: 202, speed: 5, waitTime: 0 }, 1.5, connB), true);
   net.dispose();
 });
 
@@ -162,7 +238,7 @@ test('CollisionSystem detects same-lane leader and checks spawn clearance', () =
   assert.equal(cs.isSpawnClear(seg, 25.0, 1.0, 1.6, [leader]), true);
 });
 
-test('evaluateLaneChange picks open adjacent lane when slowed down on highway', () => {
+test('evaluateLaneChange picks open adjacent lane and locks out near junction turns', () => {
   const seg = { id: 'hw:s0:fwd', kind: 'lane', length: 40, speedLimit: 12, laneOffsets: [0.78, 2.02] };
   const v = {
     laneIndex: 0,
@@ -174,9 +250,14 @@ test('evaluateLaneChange picks open adjacent lane when slowed down on highway', 
     props: { maxSpeed: 12, minGap: 1.35, length: 1.55 },
     finished: false,
     getCurrentSegment: () => seg,
+    getNextSegment: () => null,
   };
-  const target = evaluateLaneChange(v, seg, [v]);
-  assert.equal(target, 1);
+  assert.equal(evaluateLaneChange(v, seg, [v]), 1);
+
+  // Near a planned junction turn, lane changing away from the turn lane must be blocked.
+  const turnConn = { kind: 'connector', fromLaneIndex: 0, toLaneId: 'other:s0:fwd' };
+  const vNearTurn = { ...v, s: 30, getNextSegment: () => turnConn };
+  assert.equal(evaluateLaneChange(vNearTurn, seg, [vNearTurn]), null);
 });
 
 test('TrafficManager runs connected 4-way simulation smoothly and clears cleanly on road delete', () => {

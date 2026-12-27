@@ -1,9 +1,7 @@
 /**
- * Controls right-of-way and lightweight signal cycles at junctions:
- * - `connector` (2 arms): free flow.
- * - `t-junction` (3 arms): through-road priority; side-street stem stops/yields.
- * - `four-way` / `multi-way`: alternating opposing-arm signal cycle
- *   (green -> amber -> all-red clearance -> next phase).
+ * Manages junction right-of-way, signal cycles, and per-movement conflict
+ * reservations so compatible movements proceed simultaneously while crossing
+ * or merging movements never collide or deadlock.
  */
 export class JunctionController {
   constructor() {
@@ -11,12 +9,9 @@ export class JunctionController {
     this.greenDuration = 7.5;
     this.amberDuration = 1.6;
     this.allRedDuration = 0.8;
+    this.starvationTimeout = 4.5;
   }
 
-  /**
-   * Group junction arms into opposing pairs (roughly collinear directions) so
-   * N/S moves together while E/W waits cleanly.
-   */
   _groupArmPhases(arms) {
     if (arms.length <= 2) return [arms.map((a) => a.id)];
     const phases = [];
@@ -27,7 +22,6 @@ export class JunctionController {
       const group = [arms[i].id];
       used.add(arms[i].id);
 
-      // Pair with the most opposite unassigned arm (dot product nearest -1).
       let bestOpp = null;
       let bestDot = -0.5;
       for (let j = i + 1; j < arms.length; j++) {
@@ -81,7 +75,9 @@ export class JunctionController {
         stage: prev ? prev.stage : 'green', // 'green' | 'amber' | 'all-red'
         timer: prev ? prev.timer : Math.random() * 3.0,
         stemArmId,
-        occupants: new Set(),
+        occupants: new Set(), // vehicleId inside junction box
+        reservations: new Map(), // connectorId -> Set<vehicleId>
+        vehicleLocks: new Map(), // vehicleId -> connectorId
       });
     }
     this.states = nextStates;
@@ -114,42 +110,107 @@ export class JunctionController {
     return st.stage === 'amber' ? 'amber' : st.stage === 'all-red' ? 'red' : 'green';
   }
 
-  canEnterJunction(junctionId, inArmId, vehicle, distanceToMouth) {
+  _hasConflictingReservation(st, connector, vehicleId) {
+    if (!connector || !connector.conflicts || !connector.conflicts.length) return false;
+    for (const conflictId of connector.conflicts) {
+      const holders = st.reservations.get(conflictId);
+      if (!holders || !holders.size) continue;
+      for (const holderId of holders) {
+        if (holderId !== vehicleId) return true;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Check whether `vehicle` may safely enter `connector` at `junctionId`.
+   * Backwards-compatible when `connector` is passed as null/string.
+   */
+  canEnterJunction(junctionId, inArmId, vehicle, distanceToMouth, connector = null) {
     const st = this.states.get(junctionId);
     if (!st) return true;
 
-    // 2-arm connectors always flow freely.
-    if (st.type === 'connector') return true;
+    // Vehicles already holding a reservation / inside the junction keep priority to clear it.
+    if (st.vehicleLocks.has(vehicle.id) || st.occupants.has(vehicle.id)) {
+      return true;
+    }
 
-    // Signalized 4-way / multi-way intersections.
+    // 1. Signal phase check for four-way / multi-way intersections.
     if (st.isSignalized) {
       const sig = this.getArmSignal(junctionId, inArmId);
       if (sig === 'red') return false;
       if (sig === 'amber' && distanceToMouth > 2.2) return false;
-      return true;
     }
 
-    // T-junction: through-road has priority; stem yields when junction is occupied.
+    // 2. Movement conflict reservation check (compatible non-crossing movements proceed together!).
+    if (connector && this._hasConflictingReservation(st, connector, vehicle.id)) {
+      return false;
+    }
+
+    // 3. T-junction stem yielding (with starvation timeout so side streets never lock up).
     if (st.type === 't-junction' && inArmId === st.stemArmId) {
-      if (st.occupants.size > 0 && !st.occupants.has(vehicle.id)) return false;
-      // Brief pause/yield check before merging onto through road.
-      if (distanceToMouth < 3.0 && vehicle.speed > 0.6 && vehicle.waitTime < 0.35) {
+      if (st.occupants.size > 0 && (vehicle.waitTime || 0) < this.starvationTimeout) {
         return false;
       }
-      return true;
+      if (distanceToMouth < 3.0 && vehicle.speed > 0.6 && (vehicle.waitTime || 0) < 0.35) {
+        return false;
+      }
     }
 
     return true;
   }
 
-  notifyEnter(junctionId, vehicleId) {
+  reserve(junctionId, connector, vehicleId) {
     const st = this.states.get(junctionId);
-    if (st) st.occupants.add(vehicleId);
+    if (!st || !connector) return false;
+    if (st.vehicleLocks.get(vehicleId) === connector.id) return true;
+    if (this._hasConflictingReservation(st, connector, vehicleId)) return false;
+
+    // Release any stale lock held by this vehicle at this junction first.
+    if (st.vehicleLocks.has(vehicleId)) {
+      this.release(junctionId, vehicleId);
+    }
+
+    if (!st.reservations.has(connector.id)) {
+      st.reservations.set(connector.id, new Set());
+    }
+    st.reservations.get(connector.id).add(vehicleId);
+    st.vehicleLocks.set(vehicleId, connector.id);
+    st.occupants.add(vehicleId);
+    return true;
+  }
+
+  release(junctionId, vehicleId) {
+    const st = this.states.get(junctionId);
+    if (!st) return;
+    st.occupants.delete(vehicleId);
+    const connId = st.vehicleLocks.get(vehicleId);
+    if (connId) {
+      st.vehicleLocks.delete(vehicleId);
+      const holders = st.reservations.get(connId);
+      if (holders) {
+        holders.delete(vehicleId);
+        if (!holders.size) st.reservations.delete(connId);
+      }
+    }
+  }
+
+  notifyEnter(junctionId, vehicleId, connector = null) {
+    const st = this.states.get(junctionId);
+    if (!st) return;
+    st.occupants.add(vehicleId);
+    if (connector) {
+      this.reserve(junctionId, connector, vehicleId);
+    }
   }
 
   notifyExit(junctionId, vehicleId) {
+    this.release(junctionId, vehicleId);
+  }
+
+  getActiveReservationCount(junctionId) {
     const st = this.states.get(junctionId);
-    if (st) st.occupants.delete(vehicleId);
+    return st ? st.vehicleLocks.size : 0;
   }
 
   getControlledCount() {

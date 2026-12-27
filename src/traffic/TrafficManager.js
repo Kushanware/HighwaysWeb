@@ -82,7 +82,11 @@ export class TrafficManager {
     const v = this.vehicles[index];
     const seg = v.getCurrentSegment();
     if (seg && seg.kind === 'connector') {
-      this.junctionController.notifyExit(seg.junctionId, v.id);
+      this.junctionController.release(seg.junctionId, v.id);
+    }
+    const nextSeg = v.getNextSegment();
+    if (nextSeg && nextSeg.kind === 'connector') {
+      this.junctionController.release(nextSeg.junctionId, v.id);
     }
     if (v.mesh && this.vehicleGroup) {
       this.vehicleGroup.remove(v.mesh);
@@ -143,11 +147,14 @@ export class TrafficManager {
       }
     }
 
-    // 3. Advance physics and steering for every vehicle.
+    // 3. Advance physics and steering for every vehicle with broad-phase spatial index.
+    const spatialIndex = this.collisionSystem.buildSpatialIndex(this.vehicles);
     const context = {
       allVehicles: this.vehicles,
       collisionSystem: this.collisionSystem,
       junctionController: this.junctionController,
+      spatialIndex,
+      laneManager: this.laneManager,
     };
 
     for (let i = this.vehicles.length - 1; i >= 0; i--) {

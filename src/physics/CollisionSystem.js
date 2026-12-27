@@ -1,28 +1,52 @@
 /**
- * Spatial headway & conflict collision checker for vehicles sharing a lane or
- * crossing inside a junction.
+ * Spatial headway & conflict collision checker with lightweight per-segment
+ * broad-phase indexing for fast checks across dozens of active vehicles.
  */
 export class CollisionSystem {
   /**
-   * Find the closest leading vehicle ahead of `vehicle` on the exact same segment
-   * and target lane. Returns { vehicle, gap } or null.
+   * Build a per-segment lookup map once per tick to avoid O(N^2) scans.
    */
-  findLeaderOnSegment(vehicle, allVehicles) {
+  buildSpatialIndex(allVehicles) {
+    const bySegment = new Map();
+    const byJunction = new Map();
+
+    for (const v of allVehicles) {
+      if (v.finished) continue;
+      const seg = v.getCurrentSegment();
+      if (!seg) continue;
+
+      if (!bySegment.has(seg.id)) bySegment.set(seg.id, []);
+      bySegment.get(seg.id).push(v);
+
+      if (seg.kind === 'connector') {
+        if (!byJunction.has(seg.junctionId)) byJunction.set(seg.junctionId, []);
+        byJunction.get(seg.junctionId).push(v);
+      }
+    }
+
+    return { bySegment, byJunction };
+  }
+
+  /**
+   * Find the closest leading vehicle ahead of `vehicle` on the same segment,
+   * accounting for active lane changes and exact body width/length.
+   */
+  findLeaderOnSegment(vehicle, allVehicles, spatialIndex = null) {
     const seg = vehicle.getCurrentSegment();
     if (!seg) return null;
 
+    const candidates = spatialIndex ? spatialIndex.bySegment.get(seg.id) || [] : allVehicles;
     let bestLeader = null;
     let bestGap = Infinity;
 
-    for (const other of allVehicles) {
+    for (const other of candidates) {
       if (other === vehicle || other.finished) continue;
       const otherSeg = other.getCurrentSegment();
       if (!otherSeg || otherSeg.id !== seg.id) continue;
 
-      // On multi-lane segments, check lane overlap (including during active lane changes).
       if (seg.kind === 'lane') {
         const lateralDiff = Math.abs(vehicle.lateralOffset - other.lateralOffset);
-        const minLateralClear = (vehicle.props.width + other.props.width) * 0.55;
+        const minLateralClear = (vehicle.props.width + other.props.width) * 0.58;
         if (lateralDiff > minLateralClear) continue;
       }
 
@@ -40,10 +64,10 @@ export class CollisionSystem {
   }
 
   /**
-   * Check whether `vehicle` is close behind a vehicle that has already entered
-   * the immediate next segment (prevents bumper clipping right across junction mouths).
+   * Check whether `vehicle` is close behind a vehicle already on the immediate
+   * next segment (handles both lane -> connector and connector -> lane merges).
    */
-  findLeaderOnNextSegment(vehicle, allVehicles) {
+  findLeaderOnNextSegment(vehicle, allVehicles, spatialIndex = null) {
     const seg = vehicle.getCurrentSegment();
     const nextSeg = vehicle.getNextSegment();
     if (!seg || !nextSeg) return null;
@@ -51,15 +75,20 @@ export class CollisionSystem {
     const remaining = seg.length - vehicle.s;
     if (remaining > 10) return null;
 
+    const candidates = spatialIndex ? spatialIndex.bySegment.get(nextSeg.id) || [] : allVehicles;
     let bestLeader = null;
     let bestGap = Infinity;
 
-    for (const other of allVehicles) {
+    for (const other of candidates) {
       if (other === vehicle || other.finished) continue;
       const otherSeg = other.getCurrentSegment();
       if (!otherSeg || otherSeg.id !== nextSeg.id) continue;
 
-      if (nextSeg.kind === 'lane' && seg.kind === 'lane') {
+      if (nextSeg.kind === 'lane' && seg.kind === 'connector') {
+        if (other.laneIndex !== seg.toLaneIndex && other.targetLaneIndex !== seg.toLaneIndex) {
+          continue;
+        }
+      } else if (nextSeg.kind === 'lane' && seg.kind === 'lane') {
         if (other.laneIndex !== vehicle.laneIndex && other.targetLaneIndex !== vehicle.laneIndex) {
           continue;
         }
@@ -77,17 +106,17 @@ export class CollisionSystem {
   }
 
   /**
-   * Proximity check inside a junction box for crossing vehicles so two turning
-   * vehicles don't pass directly through each other.
+   * Proximity check inside a junction box for crossing/merging vehicles.
    */
-  findJunctionConflictAhead(vehicle, allVehicles) {
+  findJunctionConflictAhead(vehicle, allVehicles, spatialIndex = null) {
     const seg = vehicle.getCurrentSegment();
     if (!seg || seg.kind !== 'connector') return null;
 
+    const candidates = spatialIndex ? spatialIndex.byJunction.get(seg.junctionId) || [] : allVehicles;
     const fx = Math.sin(vehicle.yaw);
     const fz = Math.cos(vehicle.yaw);
 
-    for (const other of allVehicles) {
+    for (const other of candidates) {
       if (other === vehicle || other.finished) continue;
       const otherSeg = other.getCurrentSegment();
       if (!otherSeg || otherSeg.kind !== 'connector') continue;
@@ -96,30 +125,27 @@ export class CollisionSystem {
       const dx = other.x - vehicle.x;
       const dz = other.z - vehicle.z;
       const dist = Math.hypot(dx, dz);
-      const safeRadius = (vehicle.props.length + other.props.length) * 0.65;
-      if (dist > safeRadius * 1.45) continue;
+      const safeRadius = (vehicle.props.length + other.props.length) * 0.62;
+      if (dist > safeRadius * 1.5) continue;
 
       const forwardProj = dx * fx + dz * fz;
-      if (forwardProj <= 0.15) continue;
+      if (forwardProj <= 0.12) continue;
 
-      // Higher ID yields on symmetric ties to prevent mutual deadlocks.
+      // Deterministic tie-breaker prevents mutual deadlocks.
       if (other.speed > 0.3 || other.id < vehicle.id) {
-        const gap = Math.max(0.1, dist - safeRadius);
+        const gap = Math.max(0.08, dist - safeRadius);
         return { vehicle: other, gap };
       }
     }
     return null;
   }
 
-  /**
-   * Check whether a spawn position on a lane segment is clear of existing vehicles.
-   */
-  isSpawnClear(seg, spawnS, laneOffset, vehicleLength, allVehicles, minClearance = 3.2) {
+  isSpawnClear(seg, spawnS, laneOffset, vehicleLength, allVehicles, minClearance = 3.0) {
     for (const v of allVehicles) {
       if (v.finished) continue;
       const vSeg = v.getCurrentSegment();
       if (!vSeg || vSeg.id !== seg.id) continue;
-      if (Math.abs(v.lateralOffset - laneOffset) > 0.8) continue;
+      if (Math.abs(v.lateralOffset - laneOffset) > 0.85) continue;
       const required = (vehicleLength + v.props.length) * 0.5 + minClearance;
       if (Math.abs(v.s - spawnS) < required) return false;
     }

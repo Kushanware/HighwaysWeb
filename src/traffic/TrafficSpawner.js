@@ -2,7 +2,8 @@ import { pickVehicleCategory } from '../assets/VehicleAssets.js';
 
 /**
  * Spawns vehicles onto clear open entry lanes (or clear road spans when all
- * roads form a closed loop), assigning each a connected multi-hop route.
+ * roads form closed loops), ensuring every vehicle starts in a lane compatible
+ * with its planned connected route.
  */
 export class TrafficSpawner {
   constructor({ laneManager, routePlanner, collisionSystem, vehicleFactory }) {
@@ -18,8 +19,7 @@ export class TrafficSpawner {
     const pool = !initialScatter && entryPool.length ? entryPool : allPool;
     if (!pool.length) return null;
 
-    // Shuffle a few random attempts so spawns spread naturally across the map.
-    const maxAttempts = Math.min(10, pool.length * 2);
+    const maxAttempts = Math.min(12, pool.length * 2);
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
       const startLane = pool[Math.floor(rng() * pool.length)];
       if (!startLane || startLane.length < 3.5) continue;
@@ -37,11 +37,11 @@ export class TrafficSpawner {
         laneOffset,
         category.length,
         activeVehicles,
-        2.6
+        2.8
       );
       if (!clear) continue;
 
-      const route = this.routePlanner.planTrip(startLane, { maxHops: 6, rng });
+      const route = this.routePlanner.planTrip(startLane, laneIndex, { maxHops: 6, rng });
       if (!route.length) continue;
 
       const initialSpeed = initialScatter
