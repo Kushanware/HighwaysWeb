@@ -1,0 +1,62 @@
+{
+  "manifestVersion": 1,
+  "project": "Highways Web",
+  "note": "No third-party GLB/GLTF files are bundled yet. Every entry uses its procedural fallback builder by default so zero failed network requests occur. Set enabled=true only after placing the corresponding CC0 GLB/GLTF file under public/assets/.",
+  "directories": [
+    "public/assets/vehicles",
+    "public/assets/buildings",
+    "public/assets/vegetation",
+    "public/assets/roads",
+    "public/assets/props",
+    "public/assets/textures",
+    "public/assets/environment"
+  ],
+  "recommendedSources": [
+    {
+      "name": "Kenney",
+      "url": "https://kenney.nl/assets",
+      "license": "CC0-1.0",
+      "categories": ["vehicles", "buildings", "vegetation", "props"]
+    },
+    {
+      "name": "Quaternius",
+      "url": "https://quaternius.com",
+      "license": "CC0-1.0",
+      "categories": ["vegetation", "buildings", "props"]
+    },
+    {
+      "name": "Poly Haven",
+      "url": "https://polyhaven.com/textures",
+      "license": "CC0-1.0",
+      "categories": ["roads", "textures", "environment"]
+    },
+    {
+      "name": "ambientCG",
+      "url": "https://ambientcg.com",
+      "license": "CC0-1.0",
+      "categories": ["roads", "textures"]
+    }
+  ],
+  "assets": [
+    { "id": "vehicle.car", "category": "vehicles", "path": "/assets/vehicles/car.glb", "mode": "procedural-fallback", "license": "CC0-1.0 (when supplied)" },
+    { "id": "vehicle.suv", "category": "vehicles", "path": "/assets/vehicles/suv.glb", "mode": "procedural-fallback", "license": "CC0-1.0 (when supplied)" },
+    { "id": "vehicle.van", "category": "vehicles", "path": "/assets/vehicles/van.glb", "mode": "procedural-fallback", "license": "CC0-1.0 (when supplied)" },
+    { "id": "vehicle.delivery", "category": "vehicles", "path": "/assets/vehicles/delivery.glb", "mode": "procedural-fallback", "license": "CC0-1.0 (when supplied)" },
+    { "id": "vehicle.bus", "category": "vehicles", "path": "/assets/vehicles/bus.glb", "mode": "procedural-fallback", "license": "CC0-1.0 (when supplied)" },
+    { "id": "vehicle.truck", "category": "vehicles", "path": "/assets/vehicles/truck.glb", "mode": "procedural-fallback", "license": "CC0-1.0 (when supplied)" },
+    { "id": "vegetation.oak", "category": "vegetation", "path": "/assets/vegetation/oak.glb", "mode": "procedural-fallback", "license": "CC0-1.0 (when supplied)" },
+    { "id": "vegetation.pine", "category": "vegetation", "path": "/assets/vegetation/pine.glb", "mode": "procedural-fallback", "license": "CC0-1.0 (when supplied)" },
+    { "id": "vegetation.bush", "category": "vegetation", "path": "/assets/vegetation/bush.glb", "mode": "procedural-fallback", "license": "CC0-1.0 (when supplied)" },
+    { "id": "vegetation.rock", "category": "vegetation", "path": "/assets/vegetation/rock.glb", "mode": "procedural-fallback", "license": "CC0-1.0 (when supplied)" },
+    { "id": "building.house", "category": "buildings", "path": "/assets/buildings/house.glb", "mode": "procedural-fallback", "license": "CC0-1.0 (when supplied)" },
+    { "id": "building.commercial", "category": "buildings", "path": "/assets/buildings/commercial.glb", "mode": "procedural-fallback", "license": "CC0-1.0 (when supplied)" },
+    { "id": "building.industrial", "category": "buildings", "path": "/assets/buildings/industrial.glb", "mode": "procedural-fallback", "license": "CC0-1.0 (when supplied)" },
+    { "id": "building.warehouse", "category": "buildings", "path": "/assets/buildings/warehouse.glb", "mode": "procedural-fallback", "license": "CC0-1.0 (when supplied)" },
+    { "id": "building.roadside", "category": "buildings", "path": "/assets/buildings/roadside.glb", "mode": "procedural-fallback", "license": "CC0-1.0 (when supplied)" },
+    { "id": "prop.streetlight", "category": "props", "path": "/assets/props/streetlight.glb", "mode": "procedural-fallback", "license": "CC0-1.0 (when supplied)" },
+    { "id": "prop.sign", "category": "props", "path": "/assets/props/sign.glb", "mode": "procedural-fallback", "license": "CC0-1.0 (when supplied)" },
+    { "id": "prop.barrier", "category": "props", "path": "/assets/props/barrier.glb", "mode": "procedural-fallback", "license": "CC0-1.0 (when supplied)" },
+    { "id": "prop.utilityPole", "category": "props", "path": "/assets/props/utility_pole.glb", "mode": "procedural-fallback", "license": "CC0-1.0 (when supplied)" },
+    { "id": "prop.trafficLight", "category": "props", "path": "/assets/props/traffic_light.glb", "mode": "procedural-fallback", "license": "CC0-1.0 (when supplied)" }
+  ]
+}

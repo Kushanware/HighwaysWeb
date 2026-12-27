@@ -1,6 +1,17 @@
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import './style.css';
+import { AssetManager } from './assets/AssetManager.js';
+import { EnvironmentManager } from './assets/EnvironmentAssets.js';
+import {
+  createAsphaltTextures,
+  createShoulderTexture,
+  createTerrainTextures,
+  createWaterBumpTexture,
+} from './assets/ProceduralTextures.js';
+import { VehicleFactory, pickVehicleCategory } from './assets/VehicleAssets.js';
+import { CameraController } from './camera/CameraController.js';
+import { DEFAULT_QUALITY, getGraphicsPreset } from './config/graphics.js';
 import { MIN_POINT_SPACING, PREVIEW_Y, ROAD_TOP_Y, SNAP_TOLERANCE, getRoadSpec } from './road/constants.js';
 import { buildRoadCurve, evaluateSampleAtDistance } from './road/geometry.js';
 import { snapPointToRoad } from './road/intersections.js';
@@ -8,20 +19,22 @@ import { RoadNetwork } from './road/network.js';
 
 const host = document.querySelector('#canvas');
 const scene = new THREE.Scene();
-scene.background = new THREE.Color(0xc9b27b);
-scene.fog = new THREE.FogExp2(0xc9b27b, 0.0065);
+scene.background = new THREE.Color(0xcab98a);
+scene.fog = new THREE.FogExp2(0xcab98a, 0.005);
 
-const camera = new THREE.PerspectiveCamera(42, innerWidth / innerHeight, 0.1, 400);
+const camera = new THREE.PerspectiveCamera(42, innerWidth / innerHeight, 0.1, 420);
 camera.position.set(31, 36, 34);
 
+let currentPreset = getGraphicsPreset(DEFAULT_QUALITY);
+
 const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
-renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.setPixelRatio(Math.min(devicePixelRatio, currentPreset.maxPixelRatio));
 renderer.setSize(innerWidth, innerHeight);
-renderer.shadowMap.enabled = true;
+renderer.shadowMap.enabled = currentPreset.shadows;
 renderer.shadowMap.type = THREE.PCFSoftShadowMap;
 renderer.outputColorSpace = THREE.SRGBColorSpace;
 renderer.toneMapping = THREE.ACESFilmicToneMapping;
-renderer.toneMappingExposure = 1.15;
+renderer.toneMappingExposure = 1.12;
 host.appendChild(renderer.domElement);
 
 const controls = new OrbitControls(camera, renderer.domElement);
@@ -29,58 +42,54 @@ controls.target.set(0, 0, 0);
 controls.enableDamping = true;
 controls.dampingFactor = 0.07;
 controls.maxPolarAngle = Math.PI * 0.47;
-controls.minDistance = 9;
-controls.maxDistance = 115;
+controls.minDistance = 8;
+controls.maxDistance = 125;
 
-scene.add(new THREE.HemisphereLight(0xfff2d5, 0x625c47, 2.0));
-const sun = new THREE.DirectionalLight(0xffe8bd, 3.1);
-sun.position.set(-32, 55, 28);
-sun.castShadow = true;
-sun.shadow.mapSize.set(2048, 2048);
-Object.assign(sun.shadow.camera, { left: -65, right: 65, top: 65, bottom: -65, near: 1, far: 140 });
-sun.shadow.bias = -0.00025;
+// Keyboard camera navigation (WASD + Q/E + Shift) paired harmoniously with OrbitControls.
+const cameraController = new CameraController(camera, controls, {
+  baseSpeed: 28,
+  boostMultiplier: 2.4,
+  verticalSpeed: 19,
+});
+
+// Balanced daylight hemisphere + warm directional sun + cool rim bounce.
+const hemiLight = new THREE.HemisphereLight(0xfff4dc, 0x5c5c46, 1.9);
+scene.add(hemiLight);
+
+const sun = new THREE.DirectionalLight(0xffebc4, 2.9);
+sun.position.set(-34, 58, 30);
+sun.castShadow = currentPreset.shadows;
+sun.shadow.mapSize.set(currentPreset.shadowMapSize, currentPreset.shadowMapSize);
+Object.assign(sun.shadow.camera, { left: -68, right: 68, top: 68, bottom: -68, near: 1, far: 150 });
+sun.shadow.bias = -0.0003;
+sun.shadow.normalBias = 0.025;
 scene.add(sun);
 
-// Procedural terrain texture: sand, soil mottling, dry grass and scattered stones.
-function createTerrainTexture() {
-  const c = document.createElement('canvas');
-  c.width = c.height = 1024;
-  const ctx = c.getContext('2d');
-  ctx.fillStyle = '#c9b77f';
-  ctx.fillRect(0, 0, 1024, 1024);
-  for (let i = 0; i < 26000; i++) {
-    const x = Math.random() * 1024;
-    const y = Math.random() * 1024;
-    const r = Math.random() * 2.2 + 0.3;
-    const a = Math.random() * 0.16 + 0.025;
-    ctx.fillStyle = Math.random() > 0.5 ? `rgba(104,86,48,${a})` : `rgba(255,239,184,${a})`;
-    ctx.beginPath();
-    ctx.ellipse(x, y, r * 1.7, r, Math.random() * Math.PI, 0, Math.PI * 2);
-    ctx.fill();
-  }
-  for (let i = 0; i < 230; i++) {
-    const x = Math.random() * 1024;
-    const y = Math.random() * 1024;
-    const r = 8 + Math.random() * 32;
-    ctx.fillStyle = `rgba(151,128,75,${0.025 + Math.random() * 0.045})`;
-    ctx.beginPath();
-    ctx.ellipse(x, y, r * 1.5, r, Math.random() * 3, 0, Math.PI * 2);
-    ctx.fill();
-  }
-  const t = new THREE.CanvasTexture(c);
-  t.wrapS = t.wrapT = THREE.RepeatWrapping;
-  t.repeat.set(5, 5);
-  t.colorSpace = THREE.SRGBColorSpace;
-  return t;
-}
+const fillLight = new THREE.DirectionalLight(0xaecbe8, 0.48);
+fillLight.position.set(42, 26, -34);
+scene.add(fillLight);
 
-const groundMat = new THREE.MeshStandardMaterial({ map: createTerrainTexture(), roughness: 1 });
+// Reusable 3D Asset Pipeline (supports GLB/GLTF drop-in + procedural fallbacks).
+const assetManager = new AssetManager();
+const vehicleFactory = new VehicleFactory();
+vehicleFactory.registerWithAssetManager(assetManager);
+
+// Terrain with rich meadow/soil color + roughness textures.
+const terrainTextures = createTerrainTextures(currentPreset.terrainTexSize, currentPreset.anisotropy);
+assetManager.registerTexture(terrainTextures.map);
+assetManager.registerTexture(terrainTextures.roughnessMap);
+
+const groundMat = new THREE.MeshStandardMaterial({
+  map: terrainTextures.map,
+  roughnessMap: terrainTextures.roughnessMap,
+  roughness: 1,
+});
 const ground = new THREE.Mesh(new THREE.PlaneGeometry(180, 180, 1, 1), groundMat);
 ground.rotation.x = -Math.PI / 2;
 ground.receiveShadow = true;
 scene.add(ground);
 
-// Shallow irregular lake with layered shoreline.
+// Shallow irregular lake with layered wet/dry shoreline and subtle ripple bump map.
 const waterShape = new THREE.Shape();
 waterShape.moveTo(-15, -5);
 waterShape.bezierCurveTo(-8, -15, 8, -18, 18, -12);
@@ -89,32 +98,46 @@ waterShape.bezierCurveTo(15, 25, -2, 20, -12, 13);
 waterShape.bezierCurveTo(-22, 7, -22, 0, -15, -5);
 const lakeGeom = new THREE.ShapeGeometry(waterShape, 40);
 
-const shore = new THREE.Mesh(
+const shoreOuter = new THREE.Mesh(
   lakeGeom,
-  new THREE.MeshStandardMaterial({ color: 0xb6a16c, roughness: 1 })
+  new THREE.MeshStandardMaterial({ color: 0xb7a675, roughness: 0.96 })
 );
-shore.rotation.x = -Math.PI / 2;
-shore.position.set(24, 0.055, 24);
-shore.scale.set(1.25, 0.75, 1.25);
-scene.add(shore);
+shoreOuter.rotation.x = -Math.PI / 2;
+shoreOuter.position.set(24, 0.045, 24);
+shoreOuter.scale.set(1.31, 0.79, 1.31);
+shoreOuter.receiveShadow = true;
+scene.add(shoreOuter);
 
-const lake = new THREE.Mesh(
+const shoreWet = new THREE.Mesh(
   lakeGeom,
-  new THREE.MeshPhysicalMaterial({
-    color: 0x287b8e,
-    roughness: 0.24,
-    metalness: 0.08,
-    clearcoat: 0.7,
-    clearcoatRoughness: 0.18,
-  })
+  new THREE.MeshStandardMaterial({ color: 0x8d825a, roughness: 0.78 })
 );
+shoreWet.rotation.x = -Math.PI / 2;
+shoreWet.position.set(24, 0.06, 24);
+shoreWet.scale.set(1.23, 0.74, 1.23);
+shoreWet.receiveShadow = true;
+scene.add(shoreWet);
+
+const waterBump = createWaterBumpTexture(256);
+assetManager.registerTexture(waterBump);
+const lakeMat = new THREE.MeshPhysicalMaterial({
+  color: 0x267c91,
+  roughness: 0.22,
+  metalness: 0.06,
+  clearcoat: currentPreset.waterClearcoat,
+  clearcoatRoughness: 0.18,
+  bumpMap: waterBump,
+  bumpScale: 0.03,
+});
+const lake = new THREE.Mesh(lakeGeom, lakeMat);
 lake.rotation.x = -Math.PI / 2;
-lake.position.set(24, 0.075, 24);
+lake.position.set(24, 0.08, 24);
 lake.scale.set(1.18, 0.7, 1.18);
+lake.receiveShadow = true;
 scene.add(lake);
 
-// Fields and subtle scrub patches.
-const patchGeom = new THREE.CircleGeometry(1, 48);
+// Subtle natural field & meadow patches.
+const patchGeom = new THREE.CircleGeometry(1, 40);
 function addPatch(x, z, sx, sz, color, rot = 0) {
   const m = new THREE.Mesh(
     patchGeom,
@@ -122,102 +145,52 @@ function addPatch(x, z, sx, sz, color, rot = 0) {
       color,
       roughness: 1,
       transparent: true,
-      opacity: 0.28,
+      opacity: 0.24,
       depthWrite: false,
     })
   );
   m.rotation.x = -Math.PI / 2;
   m.rotation.z = rot;
-  m.position.set(x, 0.065, z);
+  m.position.set(x, 0.038, z);
   m.scale.set(sx, sz, 1);
   scene.add(m);
 }
-addPatch(-25, 8, 15, 22, 0x9e8a58, 0.4);
-addPatch(3, -28, 19, 12, 0x9c8754, -0.3);
-addPatch(35, -15, 16, 11, 0x9b8755, 0.2);
-for (let i = 0; i < 14; i++) {
-  const x = -43 + Math.random() * 86;
-  const z = -42 + Math.random() * 84;
-  if (Math.abs(x) < 13 && Math.abs(z) < 13) continue;
-  addPatch(x, z, 2 + Math.random() * 5, 1 + Math.random() * 3, 0xa18b58, Math.random() * 3);
-}
+addPatch(-27, 8, 15, 22, 0x8f9354, 0.4);
+addPatch(4, -29, 20, 13, 0x9c8b56, -0.3);
+addPatch(36, -15, 16, 11, 0x8a9252, 0.2);
+addPatch(-24, -20, 14, 12, 0x9b925a, -0.2);
+addPatch(0, 0, 16, 13, 0x9f9964, 0.1);
 
-// Instanced stylized low-poly trees and shrubs for low draw-call overhead.
-const foliageColors = [0x75824a, 0x8a914c, 0xa18d4d, 0x687b48, 0xb08c45];
-const treeData = [];
-for (let i = 0; i < 620; i++) {
-  const x = (Math.random() - 0.5) * 115;
-  const z = (Math.random() - 0.5) * 110;
-  if (Math.abs(x) < 12 && Math.abs(z) < 12) continue;
-  if (x > 11 && z > 10) continue;
-  const s = 0.35 + Math.random() * 0.6;
-  treeData.push({
-    x,
-    z,
-    s,
-    color: foliageColors[Math.floor(Math.random() * foliageColors.length)],
-  });
-}
+// Environment manager: instanced vegetation (oak, pine, bush, grass, rock),
+// buildings (house, commercial, industrial, warehouse, roadside), lake-safe fences,
+// and dynamic roadside props (streetlights, signs, utility poles, visual-only traffic lights).
+const envManager = new EnvironmentManager(scene, assetManager);
+envManager.populate({ seed: 4207 });
+envManager.applyQualityPreset(currentPreset);
 
-const trunkGeom = new THREE.CylinderGeometry(0.055, 0.095, 1, 5);
-const trunkMat = new THREE.MeshStandardMaterial({ color: 0x796044, roughness: 1 });
-const trunks = new THREE.InstancedMesh(trunkGeom, trunkMat, treeData.length);
-trunks.castShadow = true;
-
-const crownGeom = new THREE.IcosahedronGeometry(1, 1);
-const crownMat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 1 });
-const crowns = new THREE.InstancedMesh(crownGeom, crownMat, treeData.length);
-crowns.castShadow = true;
-
-const dummy = new THREE.Object3D();
-const tmpColor = new THREE.Color();
-treeData.forEach((t, i) => {
-  const h = 0.45 + t.s * 0.4;
-  dummy.position.set(t.x, h / 2, t.z);
-  dummy.rotation.set(0, 0, 0);
-  dummy.scale.set(t.s, h, t.s);
-  dummy.updateMatrix();
-  trunks.setMatrixAt(i, dummy.matrix);
-
-  dummy.position.set(t.x, h + 0.25 * t.s, t.z);
-  dummy.rotation.set(Math.random(), Math.random() * 2, Math.random());
-  dummy.scale.set(t.s * 0.55, t.s * 0.65, t.s * 0.55);
-  dummy.updateMatrix();
-  crowns.setMatrixAt(i, dummy.matrix);
-  crowns.setColorAt(i, tmpColor.setHex(t.color));
-});
-trunks.instanceMatrix.needsUpdate = true;
-crowns.instanceMatrix.needsUpdate = true;
-if (crowns.instanceColor) crowns.instanceColor.needsUpdate = true;
-scene.add(trunks, crowns);
-
-// Fence/hedgerow fragments with shared geometries and material.
-const fenceMat = new THREE.MeshStandardMaterial({ color: 0x927044, roughness: 1 });
-const fenceBarGeom = new THREE.BoxGeometry(1, 0.13, 0.16);
-const fencePostGeom = new THREE.BoxGeometry(0.12, 0.55, 0.12);
-for (let j = 0; j < 28; j++) {
-  const x = -44 + Math.random() * 88;
-  const z = -42 + Math.random() * 84;
-  if (Math.abs(x) < 14 && Math.abs(z) < 14) continue;
-  const len = 2 + Math.random() * 5;
-  const ang = Math.random() * Math.PI;
-  const bar = new THREE.Mesh(fenceBarGeom, fenceMat);
-  bar.position.set(x, 0.34, z);
-  bar.scale.x = len;
-  bar.rotation.y = ang;
-  bar.castShadow = true;
-  scene.add(bar);
-  for (let k = -1; k <= 1; k++) {
-    const post = new THREE.Mesh(fencePostGeom, fenceMat);
-    post.position.set(x + Math.cos(ang) * k * len * 0.4, 0.28, z - Math.sin(ang) * k * len * 0.4);
-    scene.add(post);
-  }
-}
-
-// Road network, preview overlays, snapping indicator, and vehicle layer.
+// Road network, textured PBR road materials, preview overlays, and vehicles.
 const networkRoot = new THREE.Group();
 scene.add(networkRoot);
 const network = new RoadNetwork(networkRoot);
+
+const asphaltHighway = createAsphaltTextures('#353c47', currentPreset.asphaltTexSize, currentPreset.anisotropy);
+const asphaltAvenue = createAsphaltTextures('#424952', currentPreset.asphaltTexSize, currentPreset.anisotropy);
+const asphaltStreet = createAsphaltTextures('#52585d', currentPreset.asphaltTexSize, currentPreset.anisotropy);
+const shoulderTex = createShoulderTexture(128, currentPreset.anisotropy);
+for (const maps of [asphaltHighway, asphaltAvenue, asphaltStreet]) {
+  assetManager.registerTexture(maps.map);
+  assetManager.registerTexture(maps.bumpMap);
+  assetManager.registerTexture(maps.roughnessMap);
+}
+assetManager.registerTexture(shoulderTex);
+network.setRoadTextures(
+  {
+    highway: asphaltHighway,
+    avenue: asphaltAvenue,
+    street: asphaltStreet,
+  },
+  shoulderTex
+);
 
 const vehicleGroup = new THREE.Group();
 scene.add(vehicleGroup);
@@ -255,10 +228,6 @@ scene.add(snapGroup);
 const raycaster = new THREE.Raycaster();
 const pointer = new THREE.Vector2();
 
-const carGeom = new THREE.BoxGeometry(0.62, 0.36, 1.15);
-const carColors = [0xb94132, 0xe5e2d7, 0x3b6f9d, 0xd6a33d];
-const carHeightCenter = ROAD_TOP_Y + 0.18;
-
 let activeTool = 'select';
 let points = [];
 let selectedRoadId = null;
@@ -281,6 +250,11 @@ function syncRunButton() {
   document.querySelector('#run').textContent = running ? 'Ⅱ Pause traffic' : '▶ Run traffic';
 }
 
+function syncHistory() {
+  document.querySelector('#undo').disabled = !undoStack.length;
+  document.querySelector('#redo').disabled = !redoStack.length;
+}
+
 function saveUndo() {
   undoStack.push(network.snapshot());
   if (undoStack.length > 40) undoStack.shift();
@@ -288,9 +262,8 @@ function saveUndo() {
   syncHistory();
 }
 
-function syncHistory() {
-  document.querySelector('#undo').disabled = !undoStack.length;
-  document.querySelector('#redo').disabled = !redoStack.length;
+function syncEnvironmentToNetwork() {
+  envManager.updateRoadClearance(network.getRoadList(), network.junctions);
 }
 
 function clearPreview() {
@@ -308,14 +281,12 @@ function updateSnapIndicator(snap) {
   }
   snapGroup.visible = true;
   snapGroup.position.set(activeSnap.point.x, PREVIEW_Y + 0.04, activeSnap.point.z);
-  // Distinct color: emerald for endpoint lock, bright cyan for mid-road T-junction snap.
   snapRingMat.color.setHex(activeSnap.type === 'endpoint' ? 0x22e58b : 0x00d1ff);
 }
 
 function clearVehicles() {
   for (const v of vehicles) {
     vehicleGroup.remove(v.mesh);
-    v.mesh.material.dispose();
   }
   vehicles = [];
 }
@@ -328,20 +299,16 @@ function spawnVehicles() {
     for (let j = 0; j < count; j++) {
       const laneIdx = j % route.laneOffsets.length;
       const laneOffset = route.laneOffsets[laneIdx] * route.dir;
-      const mat = new THREE.MeshStandardMaterial({
-        color: carColors[Math.floor(Math.random() * carColors.length)],
-        roughness: 0.55,
-        metalness: 0.15,
-      });
-      const car = new THREE.Mesh(carGeom, mat);
-      car.castShadow = true;
-      vehicleGroup.add(car);
+      const cat = pickVehicleCategory();
+      const mesh = assetManager.instantiate(cat.assetId);
+      if (!mesh) continue;
+      vehicleGroup.add(mesh);
       const vehicle = {
-        mesh: car,
+        mesh,
         route,
         laneOffset,
         progress: Math.random(),
-        speed: (0.0045 + Math.random() * 0.0012) * (route.lanesPerDirection > 1 ? 1.25 : 0.9),
+        speed: (0.0042 + Math.random() * 0.0012) * cat.speedFactor * (route.lanesPerDirection > 1 ? 1.25 : 0.92),
       };
       positionVehicle(vehicle);
       vehicles.push(vehicle);
@@ -358,10 +325,10 @@ function positionVehicle(v) {
   const sample = evaluateSampleAtDistance(route.samples, dist);
   if (!sample) return;
 
-  // Offset perpendicularly into the valid right-hand lane so cars stay inside edges.
+  // Offset perpendicularly into the valid right-hand lane; vehicle wheel bottoms sit at y = 0.
   const nx = -sample.tz;
   const nz = sample.tx;
-  v.mesh.position.set(sample.x + nx * laneOffset, carHeightCenter, sample.z + nz * laneOffset);
+  v.mesh.position.set(sample.x + nx * laneOffset, ROAD_TOP_Y, sample.z + nz * laneOffset);
 
   const tx = sample.tx * route.dir;
   const tz = sample.tz * route.dir;
@@ -434,11 +401,10 @@ function finishRoad() {
       if (undoStack.length > 40) undoStack.shift();
       redoStack = [];
       syncHistory();
+      syncEnvironmentToNetwork();
       if (running) spawnVehicles();
       setStatus(
-        formatNetworkSummary(
-          `Built ${getRoadSpec(type).label} (${Math.round(road.length)} m)`
-        )
+        formatNetworkSummary(`Built ${getRoadSpec(type).label} (${Math.round(road.length)} m)`)
       );
     }
   }
@@ -464,6 +430,7 @@ function restoreSnapshot(snap) {
   network.restore(snap);
   selectedRoadId = null;
   updateBudget();
+  syncEnvironmentToNetwork();
   if (!network.roads.size) {
     clearVehicles();
     running = false;
@@ -472,6 +439,28 @@ function restoreSnapshot(snap) {
     spawnVehicles();
   }
 }
+
+function applyQuality(qualityId) {
+  currentPreset = getGraphicsPreset(qualityId);
+  renderer.setPixelRatio(Math.min(devicePixelRatio, currentPreset.maxPixelRatio));
+  renderer.shadowMap.enabled = currentPreset.shadows;
+  sun.castShadow = currentPreset.shadows;
+  if (sun.shadow.mapSize.x !== currentPreset.shadowMapSize) {
+    sun.shadow.mapSize.set(currentPreset.shadowMapSize, currentPreset.shadowMapSize);
+    if (sun.shadow.map) {
+      sun.shadow.map.dispose();
+      sun.shadow.map = null;
+    }
+  }
+  scene.fog.density = currentPreset.fogDensity;
+  lakeMat.clearcoat = currentPreset.waterClearcoat;
+  envManager.applyQualityPreset(currentPreset);
+  setStatus(`Graphics quality set to ${currentPreset.label}.`);
+}
+
+document.querySelector('#quality').addEventListener('change', (e) => {
+  applyQuality(e.target.value);
+});
 
 document.querySelectorAll('.tool').forEach((b) => {
   b.addEventListener('click', () => {
@@ -494,7 +483,6 @@ renderer.domElement.addEventListener('pointerdown', (e) => {
     if (!raw) return;
     const snap = getSnappedPoint(raw);
     const chosen = new THREE.Vector3(snap.point.x, 0, snap.point.z);
-    // Reject near-duplicate consecutive clicks so invalid control points never accumulate.
     if (points.length && points[points.length - 1].distanceTo(chosen) < MIN_POINT_SPACING) {
       setStatus('Point too close to the previous point.');
       return;
@@ -522,6 +510,7 @@ renderer.domElement.addEventListener('pointerdown', (e) => {
       network.removeRoad(roadId);
       if (selectedRoadId === roadId) selectedRoadId = null;
       updateBudget();
+      syncEnvironmentToNetwork();
       if (!network.roads.size) {
         clearVehicles();
         running = false;
@@ -615,7 +604,14 @@ const clock = new THREE.Clock();
 function animate() {
   requestAnimationFrame(animate);
   const dt = Math.min(0.05, clock.getDelta());
+
+  cameraController.update(dt);
   controls.update();
+
+  if (currentPreset.waterAnimated) {
+    waterBump.offset.x = (waterBump.offset.x + dt * 0.015) % 1;
+    waterBump.offset.y = (waterBump.offset.y + dt * 0.008) % 1;
+  }
 
   if (snapGroup.visible) {
     const pulse = 1 + Math.sin(performance.now() * 0.008) * 0.14;

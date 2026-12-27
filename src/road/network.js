@@ -92,6 +92,36 @@ export class RoadNetwork {
     this.studMat = new THREE.MeshBasicMaterial({ color: 0xe7d9a5 });
     this.studMesh = null;
     this.studDummy = new THREE.Object3D();
+
+    this.asphaltTextures = new Map();
+    this.shoulderTexture = null;
+  }
+
+  /**
+   * Apply procedural or loaded PBR textures onto cached road deck and shoulder
+   * materials without touching any road geometry or junction topology.
+   */
+  setRoadTextures(asphaltMapsByType = {}, shoulderMap = null) {
+    this.shoulderTexture = shoulderMap;
+    for (const [type, maps] of Object.entries(asphaltMapsByType)) {
+      this.asphaltTextures.set(type, maps);
+      const mat = this._getDeckMaterial(type);
+      mat.color.setHex(0xffffff);
+      mat.map = maps.map || null;
+      mat.bumpMap = maps.bumpMap || null;
+      mat.bumpScale = 0.025;
+      mat.roughnessMap = maps.roughnessMap || null;
+      mat.roughness = 0.95;
+      mat.needsUpdate = true;
+    }
+    if (shoulderMap) {
+      for (const type of ['highway', 'avenue', 'street']) {
+        const sMat = this._getShoulderMaterial(type);
+        sMat.map = shoulderMap;
+        sMat.roughness = 0.98;
+        sMat.needsUpdate = true;
+      }
+    }
   }
 
   _getDeckMaterial(type) {

@@ -20,8 +20,10 @@ button { border-radius:14px; padding:9px 13px; background:transparent; color:#22
 button:hover { background:#e8edf5; }
 button:disabled { opacity:.3; cursor:default; }
 button.primary { background:#2169c4;color:white;padding:11px 18px; }
-.help { position:absolute; z-index:3; left:17px; top:85px; display:grid; gap:5px; padding:13px 16px; font-size:12px; color:#61635e; max-width:300px; }
+.help { position:absolute; z-index:3; left:17px; top:85px; display:grid; gap:5px; padding:12px 15px; font-size:12px; color:#5a5d58; max-width:320px; }
 .help b { color:#1d242b;font-size:13px; }
+.help kbd { font:inherit; font-size:10.5px; font-weight:650; padding:1px 5px; border-radius:5px; background:#eceee8; border:1px solid rgba(30,30,25,.12); color:#242b33; }
+.quality-wrap select { padding:7px 9px; font-size:12px; font-weight:600; background:#eef0ec; border-radius:11px; max-width:96px; }
 .toolbar { position:absolute; z-index:3; bottom:20px; left:50%; transform:translateX(-50%); display:flex; gap:7px; align-items:center; padding:8px; }
 .tool { width:43px;height:43px;font-size:22px; }
 .tool.active { background:#2169c4;color:white; }
