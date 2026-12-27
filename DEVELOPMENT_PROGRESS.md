@@ -2,69 +2,47 @@
 
 Repository: `Kushanware/HighwaysWeb`  
 Branch: `main`  
-Version: `0.3.0` (Prototype 0.3)
+Baseline commit: `9696b3254de2980683fe40553b889028dc81c864`  
+Version: `0.3.0` (Prototype 0.3)  
+Detailed planning source of truth: `.planning/ROADMAP.md` · Scope reference: `MASTER_FEATURE_SPEC.md`
 
-## Completed Milestones
+Status vocabulary (per `MASTER_FEATURE_SPEC.md` Section 8):  
+`Not Started` | `In Progress` | `Implemented` | `Unit Tested` | `Browser Verified` | `Pushed`
 
-### Initial Setup & Prototype Merge (`e59abc7`)
-- Merged Prototype 0.1 and Graphics Prototype 0.2 into a clean Vite + Three.js project.
-- Added `.gitignore`, instanced initial trees, and verified production build.
+## Phase Status Matrix
 
-### Task 01 — Road Geometry, Snapping, Junctions & Markings (`4cd684e`)
-- Modular road engine under `src/road/`:
-  - `constants.js`, `geometry.js`, `intersections.js`, `junctionMesh.js`, `markings.js`, `network.js`
-- Smooth straight, polyline (`road`), and spline (`curve`) roads with grounded embankment skirts.
-- Endpoint snapping (priority bonus) and mid-road centerline snapping (`2.8` world units) with pulsing indicator.
-- Automatic XZ intersection detection, clustering, and real triangulated junction decks with quadratic Bezier curb fillets.
-- Flat quad-ribbon road markings, highway double-yellow centerlines & lane dividers, stop lines, zebra crosswalks, and instanced reflective studs.
-- Incremental rebuilds, select/delete, undo/redo, clear, and live budget tracking.
+| Task / Phase | Scope | Code | Test | Browser | Git |
+| --- | --- | --- | --- | --- | --- |
+| Initial Setup (`e59abc7`) | Merge Prototype 0.1 + 0.2, `.gitignore`, build check | Implemented | Unit Tested (build) | Not Started | Pushed |
+| Task 01 (`4cd684e`) | Modular road geometry, snapping, junctions, markings | Implemented | Unit Tested (9/9) | Browser Verified | Pushed |
+| Task 01 Fix (`b54638b`) | Stud deletion, curved width, disposal, `tests/road.test.js` | Implemented | Unit Tested (12/12) | Not Started | Pushed |
+| Task 02 (`7b8beb2`) | Asset pipeline, 6 vehicles, environment, WASD camera, presets | Implemented | Unit Tested (18/18) | Browser Verified | Pushed |
+| Task 03 (`ad9c98a`) | Connected traffic simulation, IDM physics, controllers | Implemented | Unit Tested (28/28) | Browser Verified (load smoke) | Pushed |
+| Task 03.1 (`6b1c2e7`) | Lane-specific connectors, conflict reservations, routing guards | Implemented | Unit Tested (30/30) | Not Started | Pushed |
+| M0 — GSD Planning | Repo audit, `.planning/` bootstrap, conflict report, roadmap | Implemented | Unit Tested (30/30 baseline) | N/A | Local (Unpushed) |
+| M1 — Reliable Foundation | Core RNG, fixed-step clock, commands, schema v1, validator | Not Started | Not Started | Not Started | Not Started |
+| M2 — Road Catalogue & Editor | 10-preset catalog, independent lanes, widening, split/join | Not Started | Not Started | Not Started | Not Started |
+| M3 — Signals & Lane Connections | Live bulbs, priorities, signal editor, lane-connection editor | Not Started | Not Started | Not Started | Not Started |
+| M4 — Junctions & Roundabouts | V-bend/scenery polish, roundabout templates & routing | Not Started | Not Started | Not Started | Not Started |
+| M5 — Ramps & Interchanges | Slip roads, merge/diverge, interchange starter templates | Not Started | Not Started | Not Started | Not Started |
+| M6 — 7-Level Vertical Infra | Levels, grades, auto bridges, viaducts, tunnels, cut/fill | Not Started | Not Started | Not Started | Not Started |
+| M7 — Railways & Crossings | Rail layer, trains, barriers, signals, crossing stops | Not Started | Not Started | Not Started | Not Started |
+| M8 — Obstacles & Closures | Solid obstacle checks, roadworks, closures, incidents | Not Started | Not Started | Not Started | Not Started |
+| M9 — Traffic Realism & Perf | O/D demand, spillback, deterministic replay, profiling | Not Started | Not Started | Not Started | Not Started |
+| M10 — Maps & Objectives | Boundaries, exits, destinations, save/load, win/fail report | Not Started | Not Started | Not Started | Not Started |
+| M11 — Campaign & Editor | Original puzzles, sandbox mode, map/scenario editor | Not Started | Not Started | Not Started | Not Started |
+| M12 — Overlays & Polish | Route view, heatmaps, inspectors, tooltips, optional audio | Not Started | Not Started | Not Started | Not Started |
+| M13 — Release Hardening | CI workflow, migrations, browser matrix, license audit | Not Started | Not Started | Not Started | Not Started |
 
-### Task 01 Stabilization (`b54638b`)
-- Fixed leftover instanced road studs when deleting isolated/final roads.
-- Fixed curved road inner-side width pinching using curvature-radius limits.
-- Added `recalcSpent()` (exact budget accuracy), duplicate/invalid point guards, numeric clearance lookup, and `RoadNetwork.dispose()`.
-- Added initial automated test suite (`tests/road.test.js`, 12 tests).
+## Verified Baseline (HEAD `9696b32`)
+- `npm test`: **30/30 passing** (`tests/road.test.js`: 12, `tests/assets-camera.test.js`: 6, `tests/traffic-physics.test.js`: 12).
+- `npm run build`: **Succeeded** (`2.07s`, 37 modules, `dist/assets/index-DCcmQ1Lh.js`).
+- `.planning/` initialized with `PROJECT.md`, `REQUIREMENTS.md`, `ROADMAP.md`, `STATE.md`, `INGEST-CONFLICTS.md`, `intel/`, and full 7-file `.planning/codebase/` map.
+- No gameplay code modified during M0 planning.
 
-### Task 02 — 3D Asset Pipeline, Environment, Vehicles & Camera (`7b8beb2`)
-- Integration-ready GLTF/GLB asset architecture under `src/assets/` (`AssetRegistry.js`, `ModelLoader.js`, `AssetManager.js`, `ProceduralTextures.js`, `VehicleAssets.js`, `EnvironmentAssets.js`).
-- Verified CC0 sources documented in `assets/ASSET_CREDITS.md` and `assets/asset-manifest.json`; unbundled GLBs stay disabled by default so zero 404s occur.
-- Stylized procedural fallbacks: 6 vehicle categories (`car`, `suv`, `van`, `delivery`, `bus`, `truck`), instanced vegetation (oak, pine, bush, grass, rock), 5 building archetypes, roadside props, lake-safe placement, and dynamic road clearance.
-- `WASD` + `Q`/`E` + `Shift` camera navigation (`src/camera/CameraController.js`) integrated with `OrbitControls`.
-- `Low` / `Medium` (default) / `High` graphics presets (`src/config/graphics.js`).
-- Inline SVG favicon (removed `/favicon.ico` 404).
-- Added `tests/assets-camera.test.js` (6 tests).
-
-### Task 03 — Connected Traffic Simulation & Physics (`ad9c98a`)
-- Added modular simulation architecture:
-  - `src/traffic/`: `TrafficManager.js`, `TrafficSpawner.js`, `RoutePlanner.js`, `LaneManager.js`, `JunctionController.js`, `TrafficDemand.js`
-  - `src/physics/`: `VehicleDynamics.js`, `CarFollowing.js`, `SteeringSystem.js`, `CollisionSystem.js`, `LaneChanging.js`, `VehicleProperties.js`
-  - `src/vehicles/`: `VehicleController.js`, `VehicleFactory.js`
-- Connected multi-hop routing across Bezier junction connectors, IDM car-following, signal cycles, T-junction yielding, steering, lane changes, and demand-based spawning.
-- Replaced old span-wrapping vehicle loop in `src/main.js`.
-- Added `tests/traffic-physics.test.js`.
-
-### Task 03.1 — Traffic Simulation Hardening (`6b1c2e7`)
-- Upgraded `LaneManager.js` to generate true lane-specific Bezier connectors matching exact `fromLaneIndex` / `toLaneIndex` offsets with turn classification and realistic lane-movement rules (`2→2`, `2→1`, `1→2`, U-turns rejected).
-- Precomputed per-junction movement `conflicts` lists and added reservation/lock management in `JunctionController.js` (compatible movements proceed simultaneously; crossing/merging movements yield safely; starvation timeout prevents deadlocks).
-- Added per-segment and per-junction broad-phase spatial indexing in `CollisionSystem.js`.
-- Hardened `LaneChanging.js` to stay locked in turn lanes within `14m` of junctions and reject changes that break upcoming lane connectivity.
-- Updated `RoutePlanner.js` and `TrafficSpawner.js` to track `(laneId, laneIndex)` pairs across every hop.
-- Updated `VehicleController.js` and `TrafficManager.js` for pre-entry reservation, automatic lock release on exit/removal, and seamless `toLaneIndex` transitions.
-- Expanded `tests/traffic-physics.test.js` to bring total test count to **30/30 passing**.
-
-## Verification Baseline
-- `npm test`: **30/30 passing** (`tests/road.test.js`, `tests/assets-camera.test.js`, `tests/traffic-physics.test.js`).
-- `npm run build`: **Succeeded** cleanly with Vite into `dist/`.
-
-## Known Limitations
-- Signal phases are logical inside `JunctionController`; roadside traffic-light props are not yet animated to display live red/amber/green colors.
-- No interactive UI yet for editing traffic-light timing, junction priorities, or lane connections.
-- Minor scenery placement polish remains (isolated trees/fences near buildings; extreme sharp highway polyline V-bends can overlap inner markings).
-- No terrain deformation, bridges, tunnels, railway crossings, roundabouts, or save/load files yet.
-
-## Planned Next: Task 04
-- Live visual traffic-light signal colors synced to `JunctionController`.
-- Interactive traffic-light timing and phase editing UI.
-- Editable junction priorities (yield / stop / signalized / priority road).
-- Editable lane-connection controls leveraging `LaneManager`'s lane-specific connector model.
-- Roundabout junction geometry and routing support.
+## Known Open Items & Risks
+- Task 03.1 (`6b1c2e7`) has full automated test coverage (30/30) and clean build, but still needs dedicated interactive browser verification of multi-lane junction turns and conflict reservations (scheduled in M1 Phase 1.4).
+- Signal phases are logical in `JunctionController`; roadside traffic-light props are static until M3 Phase 3.1.
+- Traffic uses `Math.random()`, variable frame `dt`, and clears all vehicles on road edits — tracked in `.planning/INGEST-CONFLICTS.md` for M1.
+- Reference-game exact names/specs for the 10 road presets, 7 elevation level labels, and official campaign maps remain TBD pending demo/footage verification.
+- Minor scenery polish remains (a few trees/fences sit close to buildings; extreme sharp highway polyline V-bends can overlap inner markings) — tracked in M4 Phase 4.1.
