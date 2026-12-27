@@ -9,13 +9,14 @@ import {
   createTerrainTextures,
   createWaterBumpTexture,
 } from './assets/ProceduralTextures.js';
-import { VehicleFactory, pickVehicleCategory } from './assets/VehicleAssets.js';
+import { VehicleFactory } from './assets/VehicleAssets.js';
 import { CameraController } from './camera/CameraController.js';
 import { DEFAULT_QUALITY, getGraphicsPreset } from './config/graphics.js';
-import { MIN_POINT_SPACING, PREVIEW_Y, ROAD_TOP_Y, SNAP_TOLERANCE, getRoadSpec } from './road/constants.js';
-import { buildRoadCurve, evaluateSampleAtDistance } from './road/geometry.js';
+import { MIN_POINT_SPACING, PREVIEW_Y, SNAP_TOLERANCE, getRoadSpec } from './road/constants.js';
+import { buildRoadCurve } from './road/geometry.js';
 import { snapPointToRoad } from './road/intersections.js';
 import { RoadNetwork } from './road/network.js';
+import { TrafficManager } from './traffic/TrafficManager.js';
 
 const host = document.querySelector('#canvas');
 const scene = new THREE.Scene();
@@ -195,6 +196,12 @@ network.setRoadTextures(
 const vehicleGroup = new THREE.Group();
 scene.add(vehicleGroup);
 
+const trafficManager = new TrafficManager({
+  vehicleGroup,
+  assetManager,
+  roadNetwork: network,
+});
+
 const previewGroup = new THREE.Group();
 scene.add(previewGroup);
 
@@ -231,8 +238,6 @@ const pointer = new THREE.Vector2();
 let activeTool = 'select';
 let points = [];
 let selectedRoadId = null;
-let running = false;
-let vehicles = [];
 let undoStack = [];
 let redoStack = [];
 let activeSnap = null;
@@ -247,7 +252,7 @@ function updateBudget() {
 }
 
 function syncRunButton() {
-  document.querySelector('#run').textContent = running ? 'Ⅱ Pause traffic' : '▶ Run traffic';
+  document.querySelector('#run').textContent = trafficManager.running ? 'Ⅱ Pause traffic' : '▶ Run traffic';
 }
 
 function syncHistory() {
@@ -264,6 +269,8 @@ function saveUndo() {
 
 function syncEnvironmentToNetwork() {
   envManager.updateRoadClearance(network.getRoadList(), network.junctions);
+  trafficManager.rebuild();
+  syncRunButton();
 }
 
 function clearPreview() {
@@ -282,57 +289,6 @@ function updateSnapIndicator(snap) {
   snapGroup.visible = true;
   snapGroup.position.set(activeSnap.point.x, PREVIEW_Y + 0.04, activeSnap.point.z);
   snapRingMat.color.setHex(activeSnap.type === 'endpoint' ? 0x22e58b : 0x00d1ff);
-}
-
-function clearVehicles() {
-  for (const v of vehicles) {
-    vehicleGroup.remove(v.mesh);
-  }
-  vehicles = [];
-}
-
-function spawnVehicles() {
-  clearVehicles();
-  const routes = network.getVehicleRoutes();
-  for (const route of routes) {
-    const count = Math.max(1, Math.floor(route.length / 15));
-    for (let j = 0; j < count; j++) {
-      const laneIdx = j % route.laneOffsets.length;
-      const laneOffset = route.laneOffsets[laneIdx] * route.dir;
-      const cat = pickVehicleCategory();
-      const mesh = assetManager.instantiate(cat.assetId);
-      if (!mesh) continue;
-      vehicleGroup.add(mesh);
-      const vehicle = {
-        mesh,
-        route,
-        laneOffset,
-        progress: Math.random(),
-        speed: (0.0042 + Math.random() * 0.0012) * cat.speedFactor * (route.lanesPerDirection > 1 ? 1.25 : 0.92),
-      };
-      positionVehicle(vehicle);
-      vehicles.push(vehicle);
-    }
-  }
-}
-
-function positionVehicle(v) {
-  const { route, laneOffset, progress } = v;
-  const dist =
-    route.dir > 0
-      ? route.startDist + route.length * progress
-      : route.endDist - route.length * progress;
-  const sample = evaluateSampleAtDistance(route.samples, dist);
-  if (!sample) return;
-
-  // Offset perpendicularly into the valid right-hand lane; vehicle wheel bottoms sit at y = 0.
-  const nx = -sample.tz;
-  const nz = sample.tx;
-  v.mesh.position.set(sample.x + nx * laneOffset, ROAD_TOP_Y, sample.z + nz * laneOffset);
-
-  const tx = sample.tx * route.dir;
-  const tz = sample.tz * route.dir;
-  v.mesh.rotation.y = Math.atan2(tx, tz);
 }
 
 function formatNetworkSummary(prefix = '') {
@@ -402,7 +358,6 @@ function finishRoad() {
       redoStack = [];
       syncHistory();
       syncEnvironmentToNetwork();
-      if (running) spawnVehicles();
       setStatus(
         formatNetworkSummary(`Built ${getRoadSpec(type).label} (${Math.round(road.length)} m)`)
       );
@@ -431,13 +386,6 @@ function restoreSnapshot(snap) {
   selectedRoadId = null;
   updateBudget();
   syncEnvironmentToNetwork();
-  if (!network.roads.size) {
-    clearVehicles();
-    running = false;
-    syncRunButton();
-  } else if (running) {
-    spawnVehicles();
-  }
 }
 
 function applyQuality(qualityId) {
@@ -511,13 +459,6 @@ renderer.domElement.addEventListener('pointerdown', (e) => {
       if (selectedRoadId === roadId) selectedRoadId = null;
       updateBudget();
       syncEnvironmentToNetwork();
-      if (!network.roads.size) {
-        clearVehicles();
-        running = false;
-        syncRunButton();
-      } else if (running) {
-        spawnVehicles();
-      }
       setStatus(formatNetworkSummary('Road deleted'));
       return;
     }
@@ -591,13 +532,19 @@ document.querySelector('#clear').onclick = () => {
 };
 
 document.querySelector('#run').onclick = () => {
-  if (!running && !network.roads.size) {
+  if (!trafficManager.running && !network.roads.size) {
     setStatus('Build a road first to run traffic.');
     return;
   }
-  running = !running;
+  if (trafficManager.running) {
+    trafficManager.pause();
+    setStatus('Traffic paused.');
+  } else {
+    trafficManager.start();
+    const s = trafficManager.getStats();
+    setStatus(`Traffic running · ${s.activeVehicles} vehicles · ${s.junctionsControlled} controlled junctions`);
+  }
   syncRunButton();
-  if (running) spawnVehicles();
 };
 
 const clock = new THREE.Clock();
@@ -618,13 +565,7 @@ function animate() {
     snapRing.scale.set(pulse, pulse, 1);
   }
 
-  if (running) {
-    for (const v of vehicles) {
-      const spanLen = Math.max(1, v.route.length);
-      v.progress = (v.progress + (v.speed * dt * 60 * 14) / spanLen) % 1;
-      positionVehicle(v);
-    }
-  }
+  trafficManager.update(dt);
   renderer.render(scene, camera);
 }
 animate();
