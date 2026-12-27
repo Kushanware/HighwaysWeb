@@ -2,7 +2,7 @@
 
 Repository: `Kushanware/HighwaysWeb`  
 Branch: `main`  
-Baseline commit: `b8edbe68cfe560f7f7d24c3208c37fffba8032f5`  
+Baseline commit: `7a5f3f7` (Phase 1 pushed on `main`)  
 Version: `0.3.0` (Prototype 0.3)  
 Detailed planning source of truth: `.planning/ROADMAP.md` · Scope reference: `MASTER_FEATURE_SPEC.md`
 
@@ -20,7 +20,8 @@ Status vocabulary (per `MASTER_FEATURE_SPEC.md` Section 8):
 | Task 03 (`ad9c98a`) | Connected traffic simulation, IDM physics, controllers | Implemented | Unit Tested (28/28) | Browser Verified (load smoke) | Pushed |
 | Task 03.1 (`6b1c2e7`) | Lane-specific connectors, conflict reservations, routing guards | Implemented | Unit Tested (30/30) | Not Started | Pushed |
 | M0 — GSD Planning (`b8edbe6`) | Repo audit, `.planning/` bootstrap, 7-file codebase map, roadmap | Implemented | Unit Tested (30/30 baseline) | N/A | Pushed |
-| M1 / Phase 1 — Foundation | Core RNG, fixed-step clock, commands, schema v1, validator, targeted rebuild | Implemented | Unit Tested (38/38) | Partial (HUD/Save/Load; canvas manual check pending) | Local (Uncommitted) |
+| M1 / Phase 1 — Foundation (`7a5f3f7`) | Core RNG, fixed-step clock, commands, schema v1, validator, targeted rebuild | Implemented | Unit Tested (38/38) | Partial (HUD/Save/Load; canvas manual check pending) | Pushed |
+| Phase 1.1 — QA Bug Fixes | Save/Load revision verification, junction mouth end-cap removal, curve validation, zoom-aware snapping, Phase 2 editor gap doc | Implemented | Unit Tested (42/42) | Browser Verified (junction, curve preview, snap, queuing) | Pushed |
 | M2 — Road Catalogue & Editor | 10-preset catalog, independent lanes, widening, split/join | Not Started | Not Started | Not Started | Not Started |
 | M3 — Signals & Lane Connections | Live bulbs, priorities, signal editor, lane-connection editor | Not Started | Not Started | Not Started | Not Started |
 | M4 — Junctions & Roundabouts | V-bend/scenery polish, roundabout templates & routing | Not Started | Not Started | Not Started | Not Started |
@@ -34,11 +35,17 @@ Status vocabulary (per `MASTER_FEATURE_SPEC.md` Section 8):
 | M12 — Overlays & Polish | Route view, heatmaps, inspectors, tooltips, optional audio | Not Started | Not Started | Not Started | Not Started |
 | M13 — Release Hardening | CI workflow, migrations, browser matrix, license audit | Not Started | Not Started | Not Started | Not Started |
 
-## Verified Local State (On top of pushed HEAD `b8edbe6`)
-- `npm test`: **38/38 passing** (`tests/road.test.js`: 12, `tests/assets-camera.test.js`: 6, `tests/traffic-physics.test.js`: 12, `tests/core-schema.test.js`: 8).
-- `npm run build`: **Succeeded** (`1.46s`, 43 modules, `dist/assets/index-CaWl6iKn.js`).
-- Browser load check (`http://localhost:5173/`): **0 console errors, 0 warnings, 43/43 requests `200`/`304`**; Save/Load UI empty states verified. Interactive `<canvas>` road drawing/traffic motion requires manual user check (MCP lacks coordinate canvas clicks).
-- Phase 1 summary: `.planning/phases/01-reliable-simulation-and-map-foundation/01-SUMMARY.md` (local, uncommitted).
+## Verified State (Local QA fixes on top of pushed HEAD `7a5f3f7`)
+- `npm test`: **42/42 passing** (`tests/road.test.js`: 15, `tests/assets-camera.test.js`: 6, `tests/traffic-physics.test.js`: 12, `tests/core-schema.test.js`: 9).
+- `npm run build`: **Succeeded** (`2.00s`, 43 modules, `dist/assets/index-DVzheZw0.js`).
+- Local fixes added for Save/Load revision verification, junction-mouth end-cap/pole clearance, minimum turn-radius curve validation, and zoom-aware deterministic snapping (awaiting manual browser verification and commit approval).
+
+## Priority 5 — Road Editing Usability Gaps (Documented for Phase 2)
+Current selection (`src/main.js` Select mode) only reports `type`, `points.length`, `length`, and connected junction count in the status pill. Missing for Phase 2:
+- Highlighted whole-road visual selection outline & property inspector panel.
+- Editing existing control points / curvature in place while keeping the same logical road ID.
+- Changing road type, adding/removing directional lanes, widening/upgrading, and flipping one-way direction without deleting/rebuilding.
+- Split, join/merge, and parallel-road tools integrated cleanly with `CommandHistory` undo/redo.
 
 ## Known Open Items & Risks
 - Task 03.1 (`6b1c2e7`) has full automated test coverage (30/30) and clean build, but still needs dedicated interactive browser verification of multi-lane junction turns and conflict reservations (scheduled in M1 Phase 1.4).

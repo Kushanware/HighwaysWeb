@@ -8,7 +8,7 @@ export const STUD_Y = 0.21;
 export const PREVIEW_Y = 0.32;
 
 export const SNAP_TOLERANCE = 2.8;
-export const ENDPOINT_SNAP_BONUS = 0.65;
+export const ENDPOINT_SNAP_BONUS = 0.45;
 export const MIN_POINT_SPACING = 0.35;
 export const MIN_SPAN_LENGTH = 0.25;
 export const MAX_MITER_SCALE = 2.6;
@@ -25,6 +25,7 @@ export const ROAD_TYPES = {
     label: 'Highway',
     width: 5.8,
     shoulderExtra: 0.55,
+    minTurnRadius: 10.0,
     costPerUnit: 3.0,
     color: 0x343b46,
     shoulderColor: 0x4b4e4c,
@@ -47,6 +48,7 @@ export const ROAD_TYPES = {
     label: 'Avenue',
     width: 4.2,
     shoulderExtra: 0.42,
+    minTurnRadius: 6.5,
     costPerUnit: 2.0,
     color: 0x414851,
     shoulderColor: 0x575852,
@@ -69,6 +71,7 @@ export const ROAD_TYPES = {
     label: 'Street',
     width: 3.2,
     shoulderExtra: 0.32,
+    minTurnRadius: 4.5,
     costPerUnit: 1.2,
     color: 0x51575b,
     shoulderColor: 0x67655c,

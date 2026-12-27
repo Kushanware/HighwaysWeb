@@ -296,7 +296,8 @@ export class RoadNetwork {
       }
 
       disposeObjectMeshes(prev);
-      const built = buildRoadGeometry(road, trims);
+      const junctionMouthDists = flags.map((f) => f.dist);
+      const built = buildRoadGeometry(road, trims, junctionMouthDists);
       const markings = generateRoadMarkings(road, built.spans, flags);
       const meshes = [];
 

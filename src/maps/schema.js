@@ -25,6 +25,8 @@ export function serializeMap(roadNetwork, metadata = {}) {
     metadata: {
       name: typeof metadata.name === 'string' && metadata.name.trim() ? metadata.name.trim() : 'Untitled Map',
       createdAt: metadata.createdAt || new Date().toISOString(),
+      savedAt: metadata.savedAt || new Date().toISOString(),
+      revision: Number.isInteger(metadata.revision) && metadata.revision >= 0 ? metadata.revision : 1,
       budgetLimit: Number.isFinite(metadata.budgetLimit) ? metadata.budgetLimit : 6400,
       seed: Number.isFinite(metadata.seed) ? metadata.seed >>> 0 : 1337,
     },
@@ -120,6 +122,8 @@ export function validateMapData(raw) {
       metadata: {
         name: typeof raw.metadata?.name === 'string' ? raw.metadata.name : 'Untitled Map',
         createdAt: typeof raw.metadata?.createdAt === 'string' ? raw.metadata.createdAt : new Date().toISOString(),
+        savedAt: typeof raw.metadata?.savedAt === 'string' ? raw.metadata.savedAt : new Date().toISOString(),
+        revision: Number.isInteger(raw.metadata?.revision) && raw.metadata.revision >= 0 ? raw.metadata.revision : 1,
         budgetLimit: Number.isFinite(raw.metadata?.budgetLimit) ? raw.metadata.budgetLimit : 6400,
         seed: Number.isFinite(raw.metadata?.seed) ? raw.metadata.seed >>> 0 : 1337,
       },

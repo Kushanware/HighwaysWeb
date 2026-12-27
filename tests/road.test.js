@@ -4,16 +4,19 @@ import * as THREE from 'three';
 import { getRoadSpec, ROAD_TOP_Y } from '../src/road/constants.js';
 import {
   buildRoadCurve,
+  buildSpanGeometry,
   calculateRoadEdges,
   computeVisibleSpans,
   mergeBufferGeometriesSimple,
   sampleRoadPath,
   sanitizeControlPoints,
+  validateRoadCurve,
 } from '../src/road/geometry.js';
 import {
   detectFourWayJunctions,
   detectRoadIntersections,
   detectTJunctions,
+  getZoomAwareSnapTolerance,
   segmentIntersectXZ,
   snapPointToRoad,
 } from '../src/road/intersections.js';
@@ -325,5 +328,78 @@ test('sharp curved highway produces upward geometry and valid lane routes', () =
   const { junctions } = detectRoadIntersections(net.getRoadList());
   assert.ok(Array.isArray(junctions));
   assert.equal(ROAD_TOP_Y, 0.17);
+  net.dispose();
+});
+
+test('buildSpanGeometry omits junction mouth end caps to prevent protruding side edges', () => {
+  const spec = getRoadSpec('highway');
+  const curve = buildRoadCurve([{ x: 0, z: 0 }, { x: 20, z: 0 }], 'road');
+  const samples = sampleRoadPath(curve, curve.getLength());
+
+  const openBuilt = buildSpanGeometry(samples, spec, { capStart: true, capEnd: true });
+  const connectedBuilt = buildSpanGeometry(samples, spec, { capStart: false, capEnd: false });
+
+  // Removing both end caps removes exactly 2 quads = 8 vertices and 12 indices.
+  assert.equal(
+    openBuilt.skirtGeometry.attributes.position.count - connectedBuilt.skirtGeometry.attributes.position.count,
+    8
+  );
+  assert.equal(
+    openBuilt.skirtGeometry.index.count - connectedBuilt.skirtGeometry.index.count,
+    12
+  );
+  openBuilt.deckGeometry.dispose();
+  openBuilt.skirtGeometry.dispose();
+  connectedBuilt.deckGeometry.dispose();
+  connectedBuilt.skirtGeometry.dispose();
+});
+
+test('validateRoadCurve accepts smooth curves and rejects overly sharp bends without modifying network', () => {
+  const smooth = validateRoadCurve(
+    [{ x: -30, z: 0 }, { x: 0, z: 8 }, { x: 30, z: 0 }],
+    'highway',
+    'curve'
+  );
+  assert.equal(smooth.valid, true);
+
+  const sharpCurve = validateRoadCurve(
+    [{ x: 0, z: 0 }, { x: 4, z: 0 }, { x: 0.5, z: 2.5 }],
+    'highway',
+    'curve'
+  );
+  assert.equal(sharpCurve.valid, false);
+  assert.ok(sharpCurve.reason && sharpCurve.minRadius < sharpCurve.requiredRadius);
+
+  const sharpPolyline = validateRoadCurve(
+    [{ x: -10, z: 0 }, { x: 0, z: 0 }, { x: -2, z: 4 }],
+    'highway',
+    'road'
+  );
+  assert.equal(sharpPolyline.valid, false);
+  assert.ok(sharpPolyline.reason);
+
+  // Confirm rejection guard leaves RoadNetwork untouched.
+  const net = new RoadNetwork(new THREE.Group());
+  if (sharpCurve.valid) net.addRoad([{ x: 0, z: 0 }, { x: 4, z: 0 }, { x: 0.5, z: 2.5 }], 'highway', 'curve');
+  assert.equal(net.roads.size, 0);
+  assert.equal(net.spent, 0);
+  net.dispose();
+});
+
+test('snapping regression: nearby midroad beats distant endpoint and zoom tolerance clamps cleanly', () => {
+  const net = new RoadNetwork(new THREE.Group());
+  net.addRoad([{ x: -20, z: 0 }, { x: 20, z: 0 }], 'avenue', 'road');
+  net.addRoad([{ x: 0.9, z: 2 }, { x: 0.9, z: 20 }], 'street', 'road');
+  const roads = net.getRoadList();
+
+  // Directly over the avenue centerline (0, 0.05) must snap midroad to avenue, NOT steal to street endpoint (0.9, 2).
+  const snap = snapPointToRoad({ x: 0, z: 0.05 }, roads);
+  assert.ok(snap.snapped);
+  assert.equal(snap.type, 'midroad');
+  assert.ok(Math.abs(snap.point.z) < 0.05);
+
+  assert.equal(getZoomAwareSnapTolerance(10), 1.8);
+  assert.ok(getZoomAwareSnapTolerance(60) > 2.5 && getZoomAwareSnapTolerance(60) <= 4.2);
+  assert.equal(getZoomAwareSnapTolerance(200), 4.2);
   net.dispose();
 });

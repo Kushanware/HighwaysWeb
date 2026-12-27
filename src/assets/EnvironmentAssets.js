@@ -571,8 +571,13 @@ export class EnvironmentManager {
     this._clearRoadsideProps();
     if (!roads.length) return;
 
-    // Place streetlights & occasional utility poles cleanly along road shoulders.
+    // Place streetlights & occasional utility poles cleanly along road shoulders
+    // while keeping them completely out of the lake, other roads, and junction mouths.
+    const isNearJunction = (px, pz, pad = 2.8) =>
+      junctions.some((j) => Math.hypot(px - j.center.x, pz - j.center.z) < (j.arms?.[0]?.width || 4) * 0.9 + pad);
+
     for (const road of roads) {
+      const otherRoads = roads.filter((r) => r.id !== road.id);
       const halfW = road.type === 'highway' ? 2.9 : road.type === 'avenue' ? 2.1 : 1.6;
       const offset = halfW + 1.05;
       const step = road.type === 'highway' ? 14 : road.type === 'avenue' ? 16 : 20;
@@ -590,7 +595,11 @@ export class EnvironmentManager {
           const px = s.x + nx * offset * side;
           const pz = s.z + nz * offset * side;
 
-          if (!isInsideLake(px, pz, 1.5)) {
+          if (
+            !isInsideLake(px, pz, 1.5) &&
+            !isNearJunction(px, pz, 1.8) &&
+            !isNearAnyRoad(px, pz, otherRoads, 1.1)
+          ) {
             const propId =
               road.type === 'street' && toggle % 3 === 0 ? 'prop.utilityPole' : 'prop.streetlight';
             const rotY = Math.atan2(-nx * side, -nz * side);

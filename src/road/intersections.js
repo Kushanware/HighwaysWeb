@@ -64,9 +64,18 @@ export function segmentIntersectXZ(a1, a2, b1, b2, eps = 1e-6) {
 }
 
 /**
+ * Compute zoom-adjusted snapping tolerance so snapping feels consistent whether
+ * zoomed close to a junction or viewing the whole map from high altitude.
+ */
+export function getZoomAwareSnapTolerance(cameraDistance) {
+  if (!Number.isFinite(cameraDistance) || cameraDistance <= 0) return SNAP_TOLERANCE;
+  return Math.max(1.8, Math.min(4.2, cameraDistance * 0.052));
+}
+
+/**
  * Snap a world XZ point to nearby road endpoints or mid-road centrelines.
- * Returns { snapped, point, type, roadId, roadDist, dist } where type is
- * 'endpoint' | 'midroad' | null.
+ * Deterministic tie-breaking prefers exact closest point, with a modest bonus
+ * for endpoints so corners lock cleanly without stealing from much closer roads.
  */
 export function snapPointToRoad(point, roads, options = {}) {
   const tolerance = options.tolerance ?? SNAP_TOLERANCE;
@@ -96,10 +105,19 @@ export function snapPointToRoad(point, roads, options = {}) {
 
   if (tolerance <= 0) return best;
 
+  const consider = (candidate) => {
+    if (
+      candidate.score < best.score - 1e-6 ||
+      (Math.abs(candidate.score - best.score) <= 1e-6 && candidate.dist < best.dist)
+    ) {
+      best = candidate;
+    }
+  };
+
   for (const road of roads) {
     if (road.id === excludeRoadId || !road.samples || road.samples.length < 2) continue;
 
-    // 1. Check endpoints first (with bonus priority so clean corners feel sticky).
+    // 1. Check endpoints (modest priority bonus for clean corner locks).
     const start = road.samples[0];
     const end = road.samples[road.samples.length - 1];
     for (const [sample, isEnd] of [
@@ -108,18 +126,15 @@ export function snapPointToRoad(point, roads, options = {}) {
     ]) {
       const dist = Math.hypot(point.x - sample.x, point.z - sample.z);
       if (dist <= tolerance) {
-        const score = Math.max(0, dist - ENDPOINT_SNAP_BONUS);
-        if (score < best.score) {
-          best = {
-            snapped: true,
-            point: { x: sample.x, z: sample.z },
-            type: 'endpoint',
-            roadId: road.id,
-            roadDist: isEnd ? road.length : 0,
-            dist,
-            score,
-          };
-        }
+        consider({
+          snapped: true,
+          point: { x: sample.x, z: sample.z },
+          type: 'endpoint',
+          roadId: road.id,
+          roadDist: isEnd ? road.length : 0,
+          dist,
+          score: Math.max(0, dist - ENDPOINT_SNAP_BONUS),
+        });
       }
     }
 
@@ -128,10 +143,10 @@ export function snapPointToRoad(point, roads, options = {}) {
       const a = road.samples[i];
       const b = road.samples[i + 1];
       const proj = closestPointOnSegmentXZ(point.x, point.z, a.x, a.z, b.x, b.z);
-      if (proj.dist <= tolerance && proj.dist < best.score) {
+      if (proj.dist <= tolerance) {
         const roadDist = a.dist + (b.dist - a.dist) * proj.t;
         const nearEnd = roadDist <= 0.75 || road.length - roadDist <= 0.75;
-        best = {
+        consider({
           snapped: true,
           point: { x: proj.x, z: proj.z },
           type: nearEnd ? 'endpoint' : 'midroad',
@@ -139,7 +154,7 @@ export function snapPointToRoad(point, roads, options = {}) {
           roadDist,
           dist: proj.dist,
           score: nearEnd ? Math.max(0, proj.dist - ENDPOINT_SNAP_BONUS) : proj.dist,
-        };
+        });
       }
     }
   }

@@ -7,7 +7,7 @@ requirements: [CORE-01, CORE-02, CORE-03, CORE-04, MAP-01, TRF-00]
 tests_passed: 38
 tests_total: 38
 build_status: passed
-git_status: local-uncommitted
+git_status: pushed (7a5f3f7)
 ---
 
 # Phase 1 Summary — Reliable Simulation & Map Foundation (M1)
@@ -37,4 +37,10 @@ git_status: local-uncommitted
 
 ## Known Deviations / Notes
 - Phase 1 uses snapshot-backed `CommandHistory` built atop `serializeMap()`/`deserializeMap()` (logical JSON, zero Three.js objects) rather than rewriting `RoadNetwork` internals.
-- Local only — **not committed or pushed** pending user approval.
+- **Pushed to GitHub (`origin/main`)** at commit `7a5f3f7` (`feat: implement Phase 1 deterministic core, schema v1, commands, and targeted rebuild`).
+- **Follow-up Phase 1.1 QA Fixes (local, uncommitted):**
+  - Save/Load monotonic `revision` + `savedAt` + read-back verification + guard against saving while a preview road is unfinished (`src/maps/schema.js`, `src/main.js`).
+  - Junction mouth end-cap omission + outward skirt winding + streetlight/pole junction clearance (`src/road/geometry.js`, `src/road/network.js`, `src/assets/EnvironmentAssets.js`).
+  - Configurable minimum turning radius / acute corner validation with red invalid preview & clean rejection (`src/road/constants.js`, `src/road/geometry.js`, `src/main.js`).
+  - Deterministic snap tie-breaking + zoom-aware snap tolerance (`src/road/intersections.js`, `src/main.js`).
+  - Added 4 regression tests (`npm test`: **42/42 passing**; `npm run build`: **passed in `2.00s`**).

@@ -136,6 +136,41 @@ test('Map schema v1 serializes pure JSON and round-trips exact roads, junctions,
   target.dispose();
 });
 
+test('Repeated Save/Load persists latest Map B revision instead of stale Map A', () => {
+  const store = new Map();
+  const mockStorage = {
+    getItem: (k) => (store.has(k) ? store.get(k) : null),
+    setItem: (k, v) => store.set(k, String(v)),
+  };
+  const key = 'highwaysWeb.savedMap.v1';
+
+  // Save Map A (1 street).
+  const net = new RoadNetwork(new THREE.Group());
+  net.addRoad([{ x: -10, z: 0 }, { x: 10, z: 0 }], 'street', 'road');
+  const mapA = serializeMap(net, { name: 'Map A', revision: 1, seed: 100 });
+  mockStorage.setItem(key, JSON.stringify(mapA));
+
+  // Modify into Map B (add highway crossing -> 4-way junction) and save revision 2.
+  net.addRoad([{ x: 0, z: -15 }, { x: 0, z: 15 }], 'highway', 'road');
+  const expectedRoads = net.roads.size;
+  const expectedJunctions = net.junctions.length;
+  const expectedSpent = net.spent;
+  const mapB = serializeMap(net, { name: 'Map B', revision: 2, seed: 100 });
+  mockStorage.setItem(key, JSON.stringify(mapB));
+
+  // Simulate full browser reload into a brand-new RoadNetwork.
+  const reloaded = new RoadNetwork(new THREE.Group());
+  const loaded = deserializeMap(mockStorage.getItem(key), reloaded);
+  assert.equal(loaded.ok, true);
+  assert.equal(loaded.data.metadata.revision, 2);
+  assert.equal(loaded.data.metadata.name, 'Map B');
+  assert.equal(reloaded.roads.size, expectedRoads);
+  assert.equal(reloaded.junctions.length, expectedJunctions);
+  assert.ok(Math.abs(reloaded.spent - expectedSpent) < 1e-2);
+  net.dispose();
+  reloaded.dispose();
+});
+
 test('TrafficManager runs deterministically with the same seed and fixed steps', () => {
   const runSim = (seed) => {
     const net = new RoadNetwork(new THREE.Group());

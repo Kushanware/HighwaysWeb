@@ -329,20 +329,126 @@ export function computeVisibleSpans(totalLength, trimIntervals) {
 }
 
 /**
- * Append a quad with guaranteed upward/outward winding into indexed arrays.
+ * Append a quad with guaranteed upward/outward winding on both triangles
+ * so embankment slopes never render dark/inverted from above.
  */
 function pushQuad(positions, uvs, indices, a, b, c, d, ua, ub, uc, ud) {
   const base = positions.length / 3;
   positions.push(a.x, a.y, a.z, b.x, b.y, b.z, c.x, c.y, c.z, d.x, d.y, d.z);
   uvs.push(ua[0], ua[1], ub[0], ub[1], uc[0], uc[1], ud[0], ud[1]);
-  indices.push(base, base + 1, base + 2, base + 1, base + 3, base + 2);
+
+  const cross1 = (b.z - a.z) * (c.x - a.x) - (b.x - a.x) * (c.z - a.z);
+  if (cross1 >= 0) indices.push(base, base + 1, base + 2);
+  else indices.push(base, base + 2, base + 1);
+
+  const cross2 = (d.z - b.z) * (c.x - b.x) - (d.x - b.x) * (c.z - b.z);
+  if (cross2 >= 0) indices.push(base + 1, base + 3, base + 2);
+  else indices.push(base + 1, base + 2, base + 3);
+}
+
+/**
+ * Validate minimum turning radius / maximum curvature for a candidate road path.
+ * Smooth valid curves pass unaffected; extreme sharp bends or hairpins are rejected
+ * with diagnostic details so invalid geometry never enters the network.
+ */
+export function validateRoadCurve(points, type = 'street', curveMode = 'curve') {
+  const spec = getRoadSpec(type);
+  const requiredRadius = spec.minTurnRadius ?? Math.max(4.0, spec.width * 1.4);
+  const clean = sanitizeControlPoints(points);
+  if (clean.length < 2) {
+    return { valid: true, minRadius: Infinity, requiredRadius, worstPoint: null, reason: null };
+  }
+  if (clean.length === 2) {
+    return { valid: true, minRadius: Infinity, requiredRadius, worstPoint: null, reason: null };
+  }
+
+  // Check sharp polyline corners directly first.
+  if (curveMode === 'road') {
+    for (let i = 1; i < clean.length - 1; i++) {
+      const a = clean[i - 1];
+      const b = clean[i];
+      const c = clean[i + 1];
+      const v1x = b.x - a.x;
+      const v1z = b.z - a.z;
+      const v2x = c.x - b.x;
+      const v2z = c.z - b.z;
+      const l1 = Math.hypot(v1x, v1z);
+      const l2 = Math.hypot(v2x, v2z);
+      if (l1 < 1e-4 || l2 < 1e-4) continue;
+      const cos = Math.max(-1, Math.min(1, (v1x * v2x + v1z * v2z) / (l1 * l2)));
+      const turnAngle = Math.acos(cos);
+      // Reject acute switchbacks/V-bends tighter than ~110 degrees (turning > 70 deg in one step on highways, 95 deg on streets).
+      const maxAngle = type === 'highway' ? 1.15 : type === 'avenue' ? 1.55 : 1.85;
+      if (turnAngle > maxAngle) {
+        return {
+          valid: false,
+          minRadius: Math.max(0.1, Math.min(l1, l2) / Math.max(0.1, turnAngle)),
+          requiredRadius,
+          worstPoint: { x: b.x, z: b.z },
+          reason: `${spec.label} bend too sharp (${Math.round((turnAngle * 180) / Math.PI)}°). Use a wider curve.`,
+        };
+      }
+    }
+  }
+
+  const curve = buildRoadCurve(clean, curveMode);
+  if (!curve) {
+    return { valid: false, minRadius: 0, requiredRadius, worstPoint: null, reason: 'Invalid road path.' };
+  }
+  const length = curve.getLength();
+  if (length < 0.5) {
+    return { valid: false, minRadius: 0, requiredRadius, worstPoint: null, reason: 'Road is too short.' };
+  }
+
+  const samples = sampleRoadPath(curve, length);
+  let minRadius = Infinity;
+  let worstPoint = null;
+
+  for (let i = 1; i < samples.length - 1; i++) {
+    const prev = samples[i - 1];
+    const curr = samples[i];
+    const next = samples[i + 1];
+    const d1x = curr.x - prev.x;
+    const d1z = curr.z - prev.z;
+    const d2x = next.x - curr.x;
+    const d2z = next.z - curr.z;
+    const l1 = Math.hypot(d1x, d1z);
+    const l2 = Math.hypot(d2x, d2z);
+    if (l1 < 0.05 || l2 < 0.05) continue;
+
+    const cos = Math.max(-1, Math.min(1, (d1x * d2x + d1z * d2z) / (l1 * l2)));
+    const angle = Math.acos(cos);
+    if (angle < 0.015) continue;
+
+    const ds = (l1 + l2) * 0.5;
+    const radius = ds / angle;
+    if (radius < minRadius) {
+      minRadius = radius;
+      worstPoint = { x: curr.x, z: curr.z };
+    }
+  }
+
+  if (curveMode === 'curve' && minRadius < requiredRadius) {
+    return {
+      valid: false,
+      minRadius,
+      requiredRadius,
+      worstPoint,
+      reason: `Turn too tight for ${spec.label} (radius ${minRadius.toFixed(1)}m < min ${requiredRadius.toFixed(1)}m).`,
+    };
+  }
+
+  return { valid: true, minRadius, requiredRadius, worstPoint: null, reason: null };
 }
 
 /**
  * Build flat top-deck BufferGeometry and grounded embankment skirt geometry for a
  * single sliced road span. Top deck faces strictly +Y for consistent lighting.
+ * Open-end caps are emitted ONLY at unconnected road ends (never across junction mouths).
  */
-export function buildSpanGeometry(spanSamples, spec) {
+export function buildSpanGeometry(spanSamples, spec, options = {}) {
+  const capStart = options.capStart !== false;
+  const capEnd = options.capEnd !== false;
   const { left, right } = calculateRoadEdges(spanSamples, spec.width);
   const { left: shLeft, right: shRight } = calculateRoadEdges(
     spanSamples,
@@ -437,8 +543,11 @@ export function buildSpanGeometry(spanSamples, spec) {
     );
   }
 
-  // End caps at exposed road ends so edges look solid from low camera angles.
-  for (const endIdx of [0, spanSamples.length - 1]) {
+  // End caps ONLY at open dead-end road ends (never obstructing connected junction mouths).
+  const capEnds = [];
+  if (capStart) capEnds.push(0);
+  if (capEnd) capEnds.push(spanSamples.length - 1);
+  for (const endIdx of capEnds) {
     const capPos = skirtPositions.length / 3;
     const l = left[endIdx];
     const r = right[endIdx];
@@ -459,7 +568,12 @@ export function buildSpanGeometry(spanSamples, spec) {
       sr.z
     );
     skirtUVs.push(0, 0, 1, 0, 0, 1, 1, 1);
-    skirtIndices.push(capPos, capPos + 1, capPos + 2, capPos + 1, capPos + 3, capPos + 2);
+    const crossY = (r.z - l.z) * (sl.x - l.x) - (r.x - l.x) * (sl.z - l.z);
+    if (crossY >= 0) {
+      skirtIndices.push(capPos, capPos + 1, capPos + 2, capPos + 1, capPos + 3, capPos + 2);
+    } else {
+      skirtIndices.push(capPos, capPos + 2, capPos + 1, capPos + 1, capPos + 2, capPos + 3);
+    }
   }
 
   const skirtGeometry = new THREE.BufferGeometry();
@@ -540,19 +654,26 @@ export function mergeBufferGeometriesSimple(geometries) {
 /**
  * High-level road geometry builder.
  * Computes un-trimmed spans around junctions, builds seamless deck + skirt meshes,
- * and returns span sample slices for markings and vehicles.
+ * omits end caps wherever a span connects into a junction mouth, and returns span
+ * sample slices for markings and vehicles.
  */
-export function buildRoadGeometry(road, trimIntervals = []) {
+export function buildRoadGeometry(road, trimIntervals = [], junctionMouthDists = []) {
   const spec = getRoadSpec(road.type);
   const spanIntervals = computeVisibleSpans(road.length, trimIntervals);
   const spanData = [];
   const deckGeoms = [];
   const skirtGeoms = [];
 
+  const isAtJunction = (dist) =>
+    junctionMouthDists.some((jd) => Math.abs(jd - dist) <= 0.15);
+
   for (const iv of spanIntervals) {
     const samples = sliceSamples(road.samples, iv.start, iv.end);
     if (samples.length < 2) continue;
-    const built = buildSpanGeometry(samples, spec);
+    const built = buildSpanGeometry(samples, spec, {
+      capStart: !isAtJunction(iv.start),
+      capEnd: !isAtJunction(iv.end),
+    });
     deckGeoms.push(built.deckGeometry);
     skirtGeoms.push(built.skirtGeometry);
     spanData.push({

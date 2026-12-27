@@ -15,9 +15,9 @@ import { DEFAULT_QUALITY, getGraphicsPreset } from './config/graphics.js';
 import { SimulationClock } from './core/clock.js';
 import { CommandHistory, createSnapshotCommand } from './core/commands.js';
 import { deserializeMap, serializeMap } from './maps/schema.js';
-import { MIN_POINT_SPACING, PREVIEW_Y, SNAP_TOLERANCE, getRoadSpec } from './road/constants.js';
-import { buildRoadCurve } from './road/geometry.js';
-import { snapPointToRoad } from './road/intersections.js';
+import { MIN_POINT_SPACING, PREVIEW_Y, getRoadSpec } from './road/constants.js';
+import { buildRoadCurve, validateRoadCurve } from './road/geometry.js';
+import { getZoomAwareSnapTolerance, snapPointToRoad } from './road/intersections.js';
 import { RoadNetwork } from './road/network.js';
 import { validateNetwork } from './road/validator.js';
 import { TrafficManager } from './traffic/TrafficManager.js';
@@ -216,8 +216,10 @@ const previewGroup = new THREE.Group();
 scene.add(previewGroup);
 
 const previewLineMat = new THREE.LineBasicMaterial({ color: 0x1676e5 });
+const previewInvalidLineMat = new THREE.LineBasicMaterial({ color: 0xe53935 });
 const previewDotGeom = new THREE.SphereGeometry(0.24, 10, 8);
 const previewDotMat = new THREE.MeshBasicMaterial({ color: 0x1676e5 });
+const previewInvalidDotMat = new THREE.MeshBasicMaterial({ color: 0xe53935 });
 
 // Visual snapping indicator (ring + core dot, shifts color for endpoint vs mid-road snap).
 const snapGroup = new THREE.Group();
@@ -329,7 +331,9 @@ function getGroundPoint(e) {
 }
 
 function getSnappedPoint(rawPoint) {
-  return snapPointToRoad(rawPoint, network.getRoadList(), { tolerance: SNAP_TOLERANCE });
+  const camDist = camera.position.distanceTo(controls.target);
+  const tolerance = getZoomAwareSnapTolerance(camDist);
+  return snapPointToRoad(rawPoint, network.getRoadList(), { tolerance });
 }
 
 function drawPreview(cursorPoint = null) {
@@ -340,21 +344,36 @@ function drawPreview(cursorPoint = null) {
     ? [...points, new THREE.Vector3(cursorPoint.x, 0, cursorPoint.z)]
     : points;
 
+  const type = document.querySelector('#roadType').value;
+  const curveMode = activeTool === 'road' ? 'road' : 'curve';
+  const validation = validateRoadCurve(previewPts, type, curveMode);
+
   if (previewPts.length >= 2) {
-    const curveMode = activeTool === 'road' ? 'road' : 'curve';
     const curve = buildRoadCurve(previewPts, curveMode);
     if (curve) {
       const len = curve.getLength();
       const sampled = curve.getPoints(Math.max(12, Math.ceil(len * 1.4)));
       const linePts = sampled.map((p) => new THREE.Vector3(p.x, PREVIEW_Y, p.z));
-      previewGroup.add(new THREE.Line(new THREE.BufferGeometry().setFromPoints(linePts), previewLineMat));
+      previewGroup.add(
+        new THREE.Line(
+          new THREE.BufferGeometry().setFromPoints(linePts),
+          validation.valid ? previewLineMat : previewInvalidLineMat
+        )
+      );
     }
   }
 
   for (const p of points) {
-    const dot = new THREE.Mesh(previewDotGeom, previewDotMat);
+    const dot = new THREE.Mesh(
+      previewDotGeom,
+      validation.valid ? previewDotMat : previewInvalidDotMat
+    );
     dot.position.set(p.x, PREVIEW_Y, p.z);
     previewGroup.add(dot);
+  }
+
+  if (!validation.valid && validation.reason) {
+    setStatus(`Invalid curve: ${validation.reason}`);
   }
 }
 
@@ -363,6 +382,16 @@ function finishRoad() {
     const type = document.querySelector('#roadType').value;
     const curveMode = activeTool === 'road' ? 'road' : 'curve';
     const ptsCopy = points.map((p) => p.clone());
+    const validation = validateRoadCurve(ptsCopy, type, curveMode);
+
+    if (!validation.valid) {
+      setStatus(`Road rejected: ${validation.reason}`);
+      points = [];
+      clearPreview();
+      updateSnapIndicator(null);
+      return;
+    }
+
     let createdRoad = null;
 
     const cmd = createSnapshotCommand(
@@ -540,14 +569,43 @@ function redo() {
   setStatus(formatNetworkSummary('Redid action'));
 }
 
+function readSavedRevision() {
+  try {
+    const raw = localStorage.getItem(MAP_STORAGE_KEY);
+    if (!raw) return 0;
+    const parsed = JSON.parse(raw);
+    return Number.isInteger(parsed?.metadata?.revision) ? parsed.metadata.revision : 0;
+  } catch {
+    return 0;
+  }
+}
+
 function saveMapToStorage() {
   try {
+    if (points.length >= 2) {
+      setStatus('Finish or cancel the active preview road before saving.');
+      return false;
+    }
+    const nextRevision = readSavedRevision() + 1;
     const payload = serializeMap(network, {
       name: 'Saved Map',
+      savedAt: new Date().toISOString(),
+      revision: nextRevision,
       seed: trafficManager.rng.initialSeed,
     });
-    localStorage.setItem(MAP_STORAGE_KEY, JSON.stringify(payload));
-    setStatus(`Saved map (${payload.roads.length} road${payload.roads.length === 1 ? '' : 's'}, schema v${payload.schemaVersion}).`);
+    const encoded = JSON.stringify(payload);
+    localStorage.setItem(MAP_STORAGE_KEY, encoded);
+
+    // Read-back verification ensures the latest revision actually persisted.
+    const verified = JSON.parse(localStorage.getItem(MAP_STORAGE_KEY) || 'null');
+    if (!verified || verified.metadata?.revision !== nextRevision) {
+      setStatus('Save verification failed — storage did not persist the latest revision.');
+      return false;
+    }
+
+    setStatus(
+      `Saved rev #${nextRevision} (${payload.roads.length} road${payload.roads.length === 1 ? '' : 's'}, $${Math.round(network.spent).toLocaleString('en-US')}).`
+    );
     return true;
   } catch (err) {
     setStatus(`Save failed: ${err.message}`);
@@ -563,20 +621,32 @@ function loadMapFromStorage() {
       return false;
     }
     const parsed = JSON.parse(raw);
+    let loadedData = null;
     const cmd = createSnapshotCommand(
       'load-map',
       captureNetworkSnapshot,
       applyNetworkSnapshot,
-      () => deserializeMap(parsed, network).ok
+      () => {
+        const res = deserializeMap(parsed, network);
+        if (!res.ok) return false;
+        loadedData = res.data;
+        return true;
+      }
     );
     if (!commandHistory.execute(cmd)) {
       setStatus('Saved map is invalid or corrupted.');
       return false;
     }
+    points = [];
+    clearPreview();
+    updateSnapIndicator(null);
     updateBudget();
     syncHistory();
     syncEnvironmentToNetwork();
-    setStatus(formatNetworkSummary(`Loaded map (${network.roads.size} roads)`));
+    const rev = loadedData?.metadata?.revision ?? 1;
+    setStatus(
+      formatNetworkSummary(`Loaded rev #${rev} (${network.roads.size} road${network.roads.size === 1 ? '' : 's'})`)
+    );
     return true;
   } catch (err) {
     setStatus(`Load failed: ${err.message}`);
